@@ -219,6 +219,7 @@ type darwinTray struct {
 	pending  *menuBuild // newest SetMenu queued behind the open menu
 
 	pendingUpdates chan menuItemSnapshot // buffered channel for main-thread dispatch
+	pendingOps     *opsQueue             // main-thread dispatch for tray-level setters
 }
 
 // menuBuild is one built NSMenu tree together with the lookup tables that
@@ -271,6 +272,7 @@ func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 	return &darwinTray{
 		callbacks:      callbacks,
 		pendingUpdates: make(chan menuItemSnapshot, 64),
+		pendingOps:     newOpsQueue(),
 	}
 }
 
@@ -465,15 +467,22 @@ func (t *darwinTray) SetIcon(png []byte) error {
 
 	t.iconData = png
 
-	nsImage := createNSImage(png, false)
-	if nsImage.IsNil() {
-		return errors.New("darwin: failed to create NSImage from PNG data")
-	}
+	var ret error
+	t.runOnMain(func() {
+		if t.btn.IsNil() {
+			return // destroyed between the check and the drain
+		}
+		nsImage := createNSImage(png, false)
+		if nsImage.IsNil() {
+			ret = errors.New("darwin: failed to create NSImage from PNG data")
+			return
+		}
 
-	// [button setImage:nsImage]
-	t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		// [button setImage:nsImage]
+		t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+	})
 
-	return nil
+	return ret
 }
 
 // SetTemplateIcon sets a macOS template image. Template images are monochrome
@@ -486,15 +495,22 @@ func (t *darwinTray) SetTemplateIcon(png []byte) error {
 
 	t.iconData = png
 
-	nsImage := createNSImage(png, true)
-	if nsImage.IsNil() {
-		return errors.New("darwin: failed to create template NSImage")
-	}
+	var ret error
+	t.runOnMain(func() {
+		if t.btn.IsNil() {
+			return // destroyed between the check and the drain
+		}
+		nsImage := createNSImage(png, true)
+		if nsImage.IsNil() {
+			ret = errors.New("darwin: failed to create template NSImage")
+			return
+		}
 
-	// [button setImage:nsImage]
-	t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		// [button setImage:nsImage]
+		t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+	})
 
-	return nil
+	return ret
 }
 
 // createNSImage creates an NSImage from PNG data, optionally marking it as
@@ -536,15 +552,22 @@ func (t *darwinTray) SetTooltip(text string) error {
 		return errors.New("darwin: tray not created")
 	}
 
-	nsStr := darwin.NewNSString(text)
-	if nsStr.IsNil() {
-		return errors.New("darwin: failed to create NSString for tooltip")
-	}
+	var ret error
+	t.runOnMain(func() {
+		if t.btn.IsNil() {
+			return // destroyed between the check and the drain
+		}
+		nsStr := darwin.NewNSString(text)
+		if nsStr.IsNil() {
+			ret = errors.New("darwin: failed to create NSString for tooltip")
+			return
+		}
 
-	// [button setToolTip:nsString]
-	t.btn.SendPtr(darwinSels.setToolTip, nsStr.Ptr())
+		// [button setToolTip:nsString]
+		t.btn.SendPtr(darwinSels.setToolTip, nsStr.Ptr())
+	})
 
-	return nil
+	return ret
 }
 
 // SetMenu builds an NSMenu from our Menu struct and attaches it to the status
@@ -561,22 +584,30 @@ func (t *darwinTray) SetMenu(menu *Menu) error {
 		return errors.New("darwin: tray not created")
 	}
 
-	// Build the tree before publishing it, so an in-flight click can never
-	// observe a half-built build.
-	build, err := t.buildMenuTree(menu)
-	if err != nil {
-		return err
-	}
+	var ret error
+	t.runOnMain(func() {
+		if t.statusItem.IsNil() {
+			return // destroyed between the check and the drain
+		}
 
-	t.menuMu.Lock()
-	attach := t.stageBuildLocked(build)
-	t.menuMu.Unlock()
+		// Build the tree before publishing it, so an in-flight click can never
+		// observe a half-built build.
+		build, err := t.buildMenuTree(menu)
+		if err != nil {
+			ret = err
+			return
+		}
 
-	if attach {
-		t.attachMenu(build)
-	}
+		t.menuMu.Lock()
+		attach := t.stageBuildLocked(build)
+		t.menuMu.Unlock()
 
-	return nil
+		if attach {
+			t.attachMenu(build)
+		}
+	})
+
+	return ret
 }
 
 // stageBuildLocked decides what happens to a freshly built menu: it is
@@ -944,11 +975,36 @@ func (t *darwinTray) itemHandles(id uint32) []darwin.ID {
 	return handles
 }
 
-// applyPendingUpdates drains the pendingUpdates channel and applies AppKit
-// changes. MUST be called on the main thread (via drainUpdates: ObjC callback).
-// A snapshot with a zero ID signals Destroy.
+// runOnMain dispatches op to the main thread through the same drainUpdates:
+// mechanism item updates use. waitUntilDone:YES applies the op before
+// runOnMain returns, so callers can report errors captured inside op, and a
+// call made on the main thread itself runs inline. If the tray has no target
+// yet, or anymore after Destroy, the op is dropped, matching updateItem's
+// behavior when the menu does not exist.
+func (t *darwinTray) runOnMain(op func()) {
+	if t.target.IsNil() {
+		return
+	}
+
+	if !t.pendingOps.push(op) {
+		return
+	}
+
+	drainSel := darwin.RegisterSelector("drainUpdates:")
+	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
+		uintptr(drainSel), 0, 1) // waitUntilDone:YES
+}
+
+// applyPendingUpdates drains the pendingUpdates channel and the pendingOps
+// queue, and applies AppKit changes. MUST be called on the main thread (via
+// the drainUpdates: ObjC callback). A snapshot with a zero ID signals Destroy.
+// Both queues are drained completely each pass: every updateItem and runOnMain
+// call dispatches this drain with waitUntilDone:YES, so a queued call is always
+// applied before its caller returns and the two queues cannot reorder across
+// passes.
 func (t *darwinTray) applyPendingUpdates() {
 	for {
+		t.pendingOps.drain()
 		select {
 		case item := <-t.pendingUpdates:
 			if item.id == 0 {
@@ -1169,6 +1225,10 @@ func (t *darwinTray) Destroy() {
 // destroyOnMainThread performs the actual AppKit cleanup.
 // MUST be called on the main thread.
 func (t *darwinTray) destroyOnMainThread() {
+	// Ops queued after this point, and any still in flight, are dropped so
+	// nothing touches the released status item.
+	t.pendingOps.close()
+
 	// Remove the status item from the menu bar.
 	if !t.statusBar.IsNil() && !t.statusItem.IsNil() {
 		t.statusBar.SendPtr(darwinSels.removeStatusItem, t.statusItem.Ptr())
