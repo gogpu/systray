@@ -3,6 +3,10 @@
 package internal
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"testing"
 	"unsafe"
 
@@ -48,7 +52,7 @@ func getMenuItemInfo(t *testing.T, hmenu uintptr, uItem uintptr, byPosition bool
 	return windows.UTF16ToString(buf), mii.fState
 }
 
-// newTestWin32Tray builds a real Win32 tray without creating the message-only
+// newTestWin32Tray builds a real Win32 tray without creating the hidden
 // window: buildHMENU/populateMenu/UpdateItem do not require an HWND.
 func newTestWin32Tray() *win32Tray {
 	return NewPlatformTray(nil).(*win32Tray)
@@ -1056,5 +1060,106 @@ func TestWin32ShowContextMenu_OpenCloseHooksAndOrdering(t *testing.T) {
 		if events[i] != wantDismiss[i] {
 			t.Fatalf("dismiss events[%d] = %q, want %q (all: %v)", i, events[i], wantDismiss[i], events)
 		}
+	}
+}
+
+func makeWin32TestPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test PNG: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func overrideSystemDarkMode(t *testing.T, dark *bool) {
+	t.Helper()
+	prev := isSystemDarkMode
+	isSystemDarkMode = func() bool { return *dark }
+	t.Cleanup(func() {
+		isSystemDarkMode = prev
+	})
+}
+
+func TestThemeIconSelection(t *testing.T) {
+	dark := false
+	overrideSystemDarkMode(t, &dark)
+
+	lightPNG := []byte("light")
+	darkPNG := []byte("dark")
+
+	tray := newTestWin32Tray()
+	tray.iconData = lightPNG
+
+	if got := tray.themeIcon(); !bytes.Equal(got, lightPNG) {
+		t.Errorf("light mode without dark icon: got %q, want %q", got, lightPNG)
+	}
+
+	dark = true
+	if got := tray.themeIcon(); !bytes.Equal(got, lightPNG) {
+		t.Errorf("dark mode without dark icon: got %q, want %q", got, lightPNG)
+	}
+
+	tray.iconDark = darkPNG
+	if got := tray.themeIcon(); !bytes.Equal(got, darkPNG) {
+		t.Errorf("dark mode with dark icon: got %q, want %q", got, darkPNG)
+	}
+
+	dark = false
+	if got := tray.themeIcon(); !bytes.Equal(got, lightPNG) {
+		t.Errorf("light mode with dark icon: got %q, want %q", got, lightPNG)
+	}
+}
+
+// TestSetIconKeepsDarkVariantInDarkMode verifies that calling SetIcon while
+// Windows is in dark mode updates the stored light icon without replacing the
+// active dark icon variant.
+func TestSetIconKeepsDarkVariantInDarkMode(t *testing.T) {
+	dark := true
+	overrideSystemDarkMode(t, &dark)
+
+	validLight := makeWin32TestPNG(t, color.RGBA{R: 255, A: 255})
+	validDark := makeWin32TestPNG(t, color.RGBA{B: 255, A: 255})
+	invalidPNG := []byte("not a png")
+
+	tray := newTestWin32Tray()
+	t.Cleanup(func() {
+		if tray.hicon != 0 {
+			_, _, _ = procDestroyIcon.Call(tray.hicon)
+			tray.hicon = 0
+		}
+	})
+
+	if err := tray.SetDarkModeIcon(validDark); err != nil {
+		t.Fatalf("SetDarkModeIcon: %v", err)
+	}
+
+	// In dark mode with a dark icon set, SetIcon must apply the dark variant
+	// (validDark) rather than the newly passed light bytes (invalidPNG), while
+	// still storing the light bytes for when the system switches to light mode.
+	if err := tray.SetIcon(invalidPNG); err != nil {
+		t.Fatalf("SetIcon in dark mode tried to apply light bytes instead of dark variant: %v", err)
+	}
+	if tray.hicon == 0 {
+		t.Fatal("SetIcon did not create an HICON")
+	}
+	if !bytes.Equal(tray.iconData, invalidPNG) {
+		t.Errorf("stored iconData = %q, want %q", tray.iconData, invalidPNG)
+	}
+
+	// Switching to light mode must now apply the light variant: invalidPNG
+	// fails conversion while validLight succeeds.
+	dark = false
+	if err := tray.SetIcon(invalidPNG); err == nil {
+		t.Fatal("SetIcon in light mode succeeded with invalid PNG")
+	}
+	if err := tray.SetIcon(validLight); err != nil {
+		t.Fatalf("SetIcon(validLight) in light mode: %v", err)
 	}
 }
