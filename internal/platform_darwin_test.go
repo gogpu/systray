@@ -3,10 +3,16 @@
 package internal
 
 import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-webgpu/goffi/ffi"
 
 	"github.com/gogpu/systray/internal/darwin"
 )
@@ -701,4 +707,542 @@ func TestDarwinMenuOpenCloseHooks(t *testing.T) {
 	tray.callbacks = nil
 	tray.target.SendPtr(darwinSels.menuWillOpen, build.menu.Ptr())
 	tray.target.SendPtr(darwinSels.menuDidClose, build.menu.Ptr())
+}
+
+type testButtonState struct {
+	appearance    darwin.ID
+	image         darwin.ID
+	setImageCount int
+	lastTemplate  bool
+}
+
+var (
+	testButtonClass     darwin.Class
+	testButtonClassOnce sync.Once
+	errTestButtonClass  error
+
+	testButtonsMu sync.Mutex
+	testButtons   = make(map[uintptr]*testButtonState)
+)
+
+func registerTestButtonClass(t *testing.T) darwin.Class {
+	t.Helper()
+	testButtonClassOnce.Do(func() {
+		initDarwinSels()
+
+		nsObjectClass := darwin.GetClass("NSObject")
+		if nsObjectClass == 0 {
+			errTestButtonClass = darwin.ErrClassNotFound
+			return
+		}
+		cls := darwin.AllocateClassPair(nsObjectClass, "GoSystrayTestButton")
+		if cls == 0 {
+			errTestButtonClass = darwin.ErrClassNotFound
+			return
+		}
+
+		effectiveAppearanceIMP := ffi.NewCallback(func(self, sel uintptr) uintptr {
+			testButtonsMu.Lock()
+			state := testButtons[self]
+			var appearance darwin.ID
+			if state != nil {
+				appearance = state.appearance
+			}
+			testButtonsMu.Unlock()
+			return appearance.Ptr()
+		})
+		darwin.ClassAddMethod(cls, darwinSels.effectiveAppearance, effectiveAppearanceIMP, "@@:")
+
+		isTemplateSel := darwin.RegisterSelector("isTemplate")
+		setImageIMP := ffi.NewCallback(func(self, sel, img uintptr) uintptr {
+			newImg := darwin.ID(img)
+			var isTemplate bool
+			if !newImg.IsNil() {
+				newImg.Send(darwinSels.retain)
+				isTemplate = (newImg.Send(isTemplateSel) & 0xff) != 0
+			}
+			testButtonsMu.Lock()
+			state := testButtons[self]
+			var prev darwin.ID
+			if state != nil {
+				prev = state.image
+				state.image = newImg
+				state.setImageCount++
+				state.lastTemplate = isTemplate
+			}
+			testButtonsMu.Unlock()
+			if !prev.IsNil() {
+				prev.Send(darwinSels.release)
+			}
+			return 0
+		})
+		darwin.ClassAddMethod(cls, darwinSels.setImage, setImageIMP, "v@:@")
+
+		darwin.RegisterClassPair(cls)
+		testButtonClass = cls
+	})
+	if errTestButtonClass != nil {
+		t.Fatalf("register test button class: %v", errTestButtonClass)
+	}
+	return testButtonClass
+}
+
+func lookupTestAppearance(t *testing.T, name string) darwin.ID {
+	t.Helper()
+	nsAppearance := darwin.GetClass("NSAppearance")
+	if nsAppearance == 0 {
+		t.Fatal("NSAppearance class not found")
+	}
+	nsName := darwin.NewNSString(name)
+	if nsName.IsNil() {
+		t.Fatalf("failed to create NSString %q", name)
+	}
+	defer nsName.Send(darwinSels.release)
+
+	appearance := darwin.ID(nsAppearance).SendPtr(darwin.RegisterSelector("appearanceNamed:"), nsName.Ptr())
+	if appearance.IsNil() {
+		t.Fatalf("NSAppearance %q not found", name)
+	}
+	appearance.Send(darwinSels.retain)
+	t.Cleanup(func() {
+		appearance.Send(darwinSels.release)
+	})
+	return appearance
+}
+
+// newTestButton allocates an NSObject stand-in for NSStatusBarButton that
+// supports KVO on effectiveAppearance, isDarkAppearance, and setImage: without
+// touching NSStatusBar or the window server.
+func newTestButton(t *testing.T, tray *darwinTray, initialAppearance darwin.ID) (darwin.ID, *testButtonState) {
+	t.Helper()
+	cls := registerTestButtonClass(t)
+	btn := darwin.ID(cls).Send(darwinSels.alloc)
+	btn = btn.Send(darwinSels.init)
+	if btn.IsNil() {
+		t.Fatal("failed to allocate GoSystrayTestButton")
+	}
+	state := &testButtonState{appearance: initialAppearance}
+	testButtonsMu.Lock()
+	testButtons[btn.Ptr()] = state
+	testButtonsMu.Unlock()
+
+	tray.uiMu.Lock()
+	tray.statusItem = btn
+	tray.btn = btn
+	tray.uiMu.Unlock()
+
+	t.Cleanup(func() {
+		onMainThread(func() {
+			tray.setObservingAppearanceOnMain(false)
+		})
+		testButtonsMu.Lock()
+		prev := state.image
+		state.image = 0
+		delete(testButtons, btn.Ptr())
+		testButtonsMu.Unlock()
+		if !prev.IsNil() {
+			prev.Send(darwinSels.release)
+		}
+		btn.Send(darwinSels.release)
+	})
+
+	return btn, state
+}
+
+func makeTestPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	for y := range 2 {
+		for x := range 2 {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test PNG: %v", err)
+	}
+	return buf.Bytes()
+}
+
+// TestAppearanceKVOCallbackPausedDuringDestroy is the regression for a
+// background KVO callback racing Destroy/destroyOnMainThread:
+//   - If teardown finishes and releases target before the callback takes
+//     trayRegistryMu.RLock, the map lookup misses and the callback exits
+//     without messaging the released target.
+//   - If the callback has already entered under trayRegistryMu.RLock,
+//     destroyOnMainThread waits on trayRegistryMu.Lock before unregistering
+//     and releasing target, and postToMain drops the op on the closed queue.
+func TestAppearanceKVOCallbackPausedDuringDestroy(t *testing.T) {
+	selObserve := darwin.RegisterSelector("observeValueForKeyPath:ofObject:change:context:")
+
+	t.Run("paused before lookup while Destroy completes", func(t *testing.T) {
+		tray := newTestDarwinTray(t)
+		aqua := lookupTestAppearance(t, "NSAppearanceNameAqua")
+		btn, _ := newTestButton(t, tray, aqua)
+
+		tray.uiMu.Lock()
+		target := tray.target
+		tray.uiMu.Unlock()
+
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		appearanceKVOBeforeLookup = func() {
+			once.Do(func() {
+				close(entered)
+				<-proceed
+			})
+		}
+		t.Cleanup(func() {
+			appearanceKVOBeforeLookup = nil
+		})
+
+		kvoDone := make(chan struct{})
+		go func() {
+			defer close(kvoDone)
+			darwin.MsgSend4Ptr(target, selObserve, 0, btn.Ptr(), 0, 0)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background KVO callback did not reach pause point")
+		}
+
+		// Destroy and drain to completion while the callback is paused,
+		// unregistering and releasing target before the callback resumes.
+		tray.Destroy()
+		onMainThread(tray.applyPendingUpdates)
+
+		tray.uiMu.Lock()
+		released := tray.target.IsNil()
+		tray.uiMu.Unlock()
+		if !released {
+			t.Fatal("Destroy drain did not release target")
+		}
+
+		close(proceed)
+		select {
+		case <-kvoDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background KVO callback did not finish")
+		}
+
+		tray.pendingOps.mu.Lock()
+		queued := len(tray.pendingOps.ops)
+		tray.pendingOps.mu.Unlock()
+		if queued != 0 {
+			t.Errorf("%d ops queued after Destroy", queued)
+		}
+	})
+
+	t.Run("paused after lookup before dispatch while Destroy runs", func(t *testing.T) {
+		tray := newTestDarwinTray(t)
+		aqua := lookupTestAppearance(t, "NSAppearanceNameAqua")
+		btn, _ := newTestButton(t, tray, aqua)
+
+		tray.uiMu.Lock()
+		target := tray.target
+		tray.uiMu.Unlock()
+
+		entered := make(chan struct{})
+		proceed := make(chan struct{})
+		var once sync.Once
+		tray.beforeKVODispatch = func() {
+			once.Do(func() {
+				close(entered)
+				<-proceed
+			})
+		}
+
+		kvoDone := make(chan struct{})
+		go func() {
+			defer close(kvoDone)
+			darwin.MsgSend4Ptr(target, selObserve, 0, btn.Ptr(), 0, 0)
+		}()
+
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background KVO callback did not reach pre-dispatch pause")
+		}
+
+		// Close the queue and start teardown on the main thread. Teardown
+		// must wait on trayRegistryMu.Lock until the in-flight callback
+		// finishes before releasing target.
+		tray.Destroy()
+		drainDone := make(chan struct{})
+		go func() {
+			defer close(drainDone)
+			onMainThread(tray.applyPendingUpdates)
+		}()
+
+		time.Sleep(15 * time.Millisecond)
+		select {
+		case <-drainDone:
+			t.Fatal("destroyOnMainThread finished while KVO callback was still holding trayRegistryMu.RLock")
+		default:
+		}
+		tray.uiMu.Lock()
+		stillAlive := !tray.target.IsNil()
+		tray.uiMu.Unlock()
+		if !stillAlive {
+			t.Fatal("target was released before in-flight KVO callback finished")
+		}
+
+		close(proceed)
+		select {
+		case <-kvoDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("background KVO callback did not finish")
+		}
+		select {
+		case <-drainDone:
+		case <-time.After(5 * time.Second):
+			t.Fatal("destroyOnMainThread did not finish after KVO callback resumed")
+		}
+
+		tray.uiMu.Lock()
+		released := tray.target.IsNil()
+		tray.uiMu.Unlock()
+		if !released {
+			t.Error("Destroy drain did not release target")
+		}
+		if !tray.pendingOps.isClosed() {
+			t.Error("ops queue not closed after Destroy")
+		}
+		tray.pendingOps.mu.Lock()
+		queued := len(tray.pendingOps.ops)
+		tray.pendingOps.mu.Unlock()
+		if queued != 0 {
+			t.Errorf("%d ops queued after Destroy", queued)
+		}
+	})
+}
+
+// TestRepeatedAppearanceChangesRace exercises real KVO effectiveAppearance
+// transitions, template precedence, NSImage release across repeated switches,
+// and concurrent off-main KVO notifications racing SetIcon / SetDarkModeIcon /
+// SetTemplateIcon under -race.
+func TestRepeatedAppearanceChangesRace(t *testing.T) {
+	tray := newTestDarwinTray(t)
+	aqua := lookupTestAppearance(t, "NSAppearanceNameAqua")
+	dark := lookupTestAppearance(t, "NSAppearanceNameDarkAqua")
+	btn, state := newTestButton(t, tray, aqua)
+
+	lightPNG := makeTestPNG(t, color.RGBA{R: 255, A: 255})
+	darkPNG := makeTestPNG(t, color.RGBA{B: 255, A: 255})
+
+	willChangeSel := darwin.RegisterSelector("willChangeValueForKey:")
+	didChangeSel := darwin.RegisterSelector("didChangeValueForKey:")
+	selObserve := darwin.RegisterSelector("observeValueForKeyPath:ofObject:change:context:")
+
+	// Deterministic KVO switches on the main thread.
+	var (
+		initErr        error
+		observing      bool
+		aquaWasDark    bool
+		flipErr        string
+		beforeCount    int
+		afterCount     int
+		lastTemplate   bool
+		tmplAfterSet   bool
+		restoreErr     error
+		setTemplateErr error
+	)
+	onMainThread(func() {
+		if err := tray.SetIcon(lightPNG); err != nil {
+			initErr = err
+			return
+		}
+		if err := tray.SetDarkModeIcon(darkPNG); err != nil {
+			initErr = err
+			return
+		}
+		observing = tray.observingAppearance
+		aquaWasDark = isDarkAppearance(btn)
+
+		testButtonsMu.Lock()
+		beforeCount = state.setImageCount
+		testButtonsMu.Unlock()
+
+		for i := range 10 {
+			next := dark
+			wantDark := true
+			if i%2 == 1 {
+				next = aqua
+				wantDark = false
+			}
+			btn.SendPtr(willChangeSel, appearanceObjects.keyPath.Ptr())
+			testButtonsMu.Lock()
+			state.appearance = next
+			testButtonsMu.Unlock()
+			btn.SendPtr(didChangeSel, appearanceObjects.keyPath.Ptr())
+
+			if got := isDarkAppearance(btn); got != wantDark {
+				flipErr = "isDarkAppearance mismatch after KVO flip"
+				return
+			}
+			tray.applyPendingUpdates()
+		}
+
+		testButtonsMu.Lock()
+		afterCount = state.setImageCount
+		lastTemplate = state.lastTemplate
+		testButtonsMu.Unlock()
+
+		// Template icon takes precedence over dark mode icon.
+		if err := tray.SetTemplateIcon(lightPNG); err != nil {
+			setTemplateErr = err
+			return
+		}
+		testButtonsMu.Lock()
+		tmplAfterSet = state.lastTemplate
+		testButtonsMu.Unlock()
+
+		restoreErr = tray.SetIcon(lightPNG)
+	})
+
+	if initErr != nil {
+		t.Fatalf("SetIcon/SetDarkModeIcon: %v", initErr)
+	}
+	if !observing {
+		t.Fatal("expected KVO observer to be registered after SetDarkModeIcon")
+	}
+	if aquaWasDark {
+		t.Fatal("aqua appearance classified as dark")
+	}
+	if flipErr != "" {
+		t.Fatal(flipErr)
+	}
+	if afterCount-beforeCount != 10 {
+		t.Errorf("setImage calls across 10 KVO flips = %d, want 10", afterCount-beforeCount)
+	}
+	if lastTemplate {
+		t.Error("non-template icon unexpectedly marked as template")
+	}
+	if setTemplateErr != nil {
+		t.Fatalf("SetTemplateIcon: %v", setTemplateErr)
+	}
+	if !tmplAfterSet {
+		t.Error("SetTemplateIcon did not mark image as template")
+	}
+	if restoreErr != nil {
+		t.Fatalf("SetIcon restore: %v", restoreErr)
+	}
+
+	// Concurrent stress under -race: background KVO notifications + concurrent
+	// setters draining onto the main thread.
+	tray.uiMu.Lock()
+	target := tray.target
+	tray.uiMu.Unlock()
+
+	stopDrain := make(chan struct{})
+	drainerDone := make(chan struct{})
+	go func() {
+		defer close(drainerDone)
+		for {
+			select {
+			case <-stopDrain:
+				return
+			default:
+				onMainThread(tray.applyPendingUpdates)
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for w := range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 30 {
+				next := dark
+				if (i+w)%2 == 0 {
+					next = aqua
+				}
+				testButtonsMu.Lock()
+				state.appearance = next
+				testButtonsMu.Unlock()
+				darwin.MsgSend4Ptr(target, selObserve, 0, btn.Ptr(), 0, 0)
+			}
+		}()
+	}
+	for range 2 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range 15 {
+				switch i % 4 {
+				case 0:
+					if err := tray.SetDarkModeIcon(darkPNG); err != nil {
+						t.Errorf("SetDarkModeIcon(dark): %v", err)
+					}
+				case 1:
+					if err := tray.SetIcon(lightPNG); err != nil {
+						t.Errorf("SetIcon: %v", err)
+					}
+				case 2:
+					if err := tray.SetDarkModeIcon(nil); err != nil {
+						t.Errorf("SetDarkModeIcon(nil): %v", err)
+					}
+				case 3:
+					if err := tray.SetTemplateIcon(lightPNG); err != nil {
+						t.Errorf("SetTemplateIcon: %v", err)
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	tray.Destroy()
+	close(stopDrain)
+	<-drainerDone
+	onMainThread(tray.applyPendingUpdates)
+
+	tray.uiMu.Lock()
+	released := tray.target.IsNil()
+	tray.uiMu.Unlock()
+	if !released {
+		t.Error("Destroy did not release target")
+	}
+	if tray.observingAppearance {
+		t.Error("KVO observer still marked active after Destroy")
+	}
+}
+
+// TestSetDarkModeIconAfterDestroyDoesNotBlock verifies that SetDarkModeIcon
+// from a background goroutine after Destroy returns immediately without a run
+// loop and queues nothing.
+func TestSetDarkModeIconAfterDestroyDoesNotBlock(t *testing.T) {
+	tray := newTestDarwinTray(t)
+	aqua := lookupTestAppearance(t, "NSAppearanceNameAqua")
+	_, _ = newTestButton(t, tray, aqua)
+	darkPNG := makeTestPNG(t, color.RGBA{B: 255, A: 255})
+
+	tray.Destroy()
+
+	var err error
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		err = tray.SetDarkModeIcon(darkPNG)
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SetDarkModeIcon after Destroy blocked")
+	}
+	if err != nil {
+		t.Errorf("SetDarkModeIcon after Destroy: %v", err)
+	}
+	tray.pendingOps.mu.Lock()
+	queued := len(tray.pendingOps.ops)
+	tray.pendingOps.mu.Unlock()
+	if queued != 0 {
+		t.Errorf("%d ops queued after Destroy", queued)
+	}
 }
