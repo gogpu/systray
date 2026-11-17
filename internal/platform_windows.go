@@ -100,9 +100,6 @@ const (
 	mfsDisabled = 0x00000003
 )
 
-// HWND_MESSAGE parent for message-only windows.
-const hwndMessage = ^uintptr(2) // (HWND)-3 = HWND_MESSAGE
-
 // ChangeWindowMessageFilterEx constants (Windows 7+, UIPI).
 const (
 	msgfltAllow = 1
@@ -237,7 +234,7 @@ type notifyIconIdentifier struct {
 }
 
 // trayRegistry maps HWND to tray instance for wndProc routing.
-// Multiple tray icons each have their own message-only window.
+// Multiple tray icons each have their own hidden window.
 var (
 	trayMu       sync.RWMutex
 	trayRegistry = make(map[uintptr]*win32Tray)
@@ -256,7 +253,7 @@ var taskbarCreatedMsg uint32
 
 // win32Tray implements PlatformTray using Shell_NotifyIconW.
 type win32Tray struct {
-	hwnd       uintptr // message-only window for tray callbacks
+	hwnd       uintptr // hidden window for tray callbacks
 	uid        uint32  // icon ID passed to Shell_NotifyIconW
 	externalID string  // optional stable ID used to derive uid
 	hicon      uintptr // current HICON handle
@@ -344,7 +341,7 @@ func trayUIDFromID(id string) uint32 {
 }
 
 // Create initializes the Win32 tray: registers the window class (once),
-// creates a message-only window, and registers the TaskbarCreated message.
+// creates a hidden window, and registers the TaskbarCreated message.
 func (t *win32Tray) Create() error {
 	classOnce.Do(func() {
 		errClassRegister = registerTrayWindowClass()
@@ -367,9 +364,10 @@ func (t *win32Tray) Create() error {
 		t.uid = uint32(NewTrayID())
 	}
 
-	// Allow the TaskbarCreated message through UIPI for elevated processes.
-	if taskbarCreatedMsg != 0 {
-		if err := procChangeWindowMessageFilterEx.Find(); err == nil {
+	// Allow TaskbarCreated and WM_SETTINGCHANGE through UIPI so elevated
+	// processes still receive explorer restart and theme-change broadcasts.
+	if err := procChangeWindowMessageFilterEx.Find(); err == nil {
+		if taskbarCreatedMsg != 0 {
 			ret, _, _ := procChangeWindowMessageFilterEx.Call(
 				t.hwnd,
 				uintptr(taskbarCreatedMsg),
@@ -380,13 +378,22 @@ func (t *win32Tray) Create() error {
 				slog.Warn("systray: ChangeWindowMessageFilterEx failed for TaskbarCreated")
 			}
 		}
+		ret, _, _ := procChangeWindowMessageFilterEx.Call(
+			t.hwnd,
+			uintptr(wmSettingChange),
+			uintptr(msgfltAllow),
+			0,
+		)
+		if ret == 0 {
+			slog.Warn("systray: ChangeWindowMessageFilterEx failed for WM_SETTINGCHANGE")
+		}
 	}
 
 	return nil
 }
 
 // registerTrayWindowClass registers the window class used by all tray
-// message-only windows. Called once via sync.Once.
+// hidden windows. Called once via sync.Once.
 func registerTrayWindowClass() error {
 	// Register TaskbarCreated for explorer crash recovery.
 	msgName, err := windows.UTF16PtrFromString("TaskbarCreated")
@@ -420,8 +427,13 @@ func registerTrayWindowClass() error {
 	return nil
 }
 
-// createMessageWindow creates an HWND_MESSAGE window for tray callbacks
+// createMessageWindow creates a hidden top-level window for tray callbacks
 // and registers the tray instance in the global registry.
+//
+// The window is a never-shown top-level window rather than a message-only
+// (HWND_MESSAGE) window because message-only windows do not receive broadcast
+// messages, such as WM_SETTINGCHANGE ("ImmersiveColorSet") for theme changes
+// and TaskbarCreated for explorer.exe restarts.
 func createMessageWindow(t *win32Tray) (uintptr, error) {
 	className, err := windows.UTF16PtrFromString("GoGPUSystrayMsg")
 	if err != nil {
@@ -436,13 +448,13 @@ func createMessageWindow(t *win32Tray) (uintptr, error) {
 		0,                                  // lpWindowName (none needed)
 		0,                                  // dwStyle
 		0, 0, 0, 0,                         // x, y, w, h
-		hwndMessage, // hWndParent = HWND_MESSAGE
-		0,           // hMenu
-		hinstance,   // hInstance
-		0,           // lpParam
+		0,         // hWndParent (top-level; dwStyle has no WS_VISIBLE)
+		0,         // hMenu
+		hinstance, // hInstance
+		0,         // lpParam
 	)
 	if hwnd == 0 {
-		return 0, fmt.Errorf("CreateWindowExW HWND_MESSAGE failed")
+		return 0, fmt.Errorf("CreateWindowExW failed for hidden tray window")
 	}
 
 	trayMu.Lock()
@@ -463,7 +475,9 @@ func (t *win32Tray) SetIcon(png []byte) error {
 	// Store PNG for explorer crash recovery and theme switching.
 	t.iconData = png
 
-	return t.applyIcon(png)
+	// Keep showing the dark mode icon if it applies, so that updating the
+	// light icon while in dark mode does not replace the visible icon.
+	return t.applyIcon(t.themeIcon())
 }
 
 // SetDarkModeIcon sets an alternative icon displayed when Windows is in dark mode.
@@ -1135,7 +1149,7 @@ func (t *win32Tray) updateItemInMenu(state *menuItemMap, item menuItemSnapshot) 
 
 // --- Window procedure ---
 
-// trayWndProc handles messages for tray message-only windows.
+// trayWndProc handles messages for the hidden tray windows.
 func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	// Look up the tray instance for this HWND.
 	trayMu.RLock()
@@ -1356,9 +1370,14 @@ func (t *win32Tray) endPopup(commandID uint32, state *menuItemMap) *MenuItem {
 
 // isSystemDarkMode checks the Windows registry to determine if the system
 // is using dark mode. Returns true for dark mode, false for light mode.
-// Reads HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme.
+// Package-level var so tests can override theme detection without mutating
+// the registry.
+var isSystemDarkMode = querySystemDarkMode
+
+// querySystemDarkMode reads
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\SystemUsesLightTheme.
 // Returns false (light mode) if the registry key cannot be read (pre-Windows 10 1809).
-func isSystemDarkMode() bool {
+func querySystemDarkMode() bool {
 	key, err := registry.OpenKey(registry.CURRENT_USER,
 		`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`,
 		registry.QUERY_VALUE)
