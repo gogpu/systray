@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"unsafe"
 
 	"github.com/go-webgpu/goffi/ffi"
 
@@ -29,6 +30,19 @@ var darwinSels struct {
 	alloc   darwin.SEL
 	init    darwin.SEL
 	release darwin.SEL
+	retain  darwin.SEL
+
+	// NSKeyValueObserving
+	addObserverForKeyPath    darwin.SEL // addObserver:forKeyPath:options:context:
+	removeObserverForKeyPath darwin.SEL // removeObserver:forKeyPath:
+
+	// NSView / NSAppearance
+	effectiveAppearance               darwin.SEL
+	bestMatchFromAppearancesWithNames darwin.SEL // bestMatchFromAppearancesWithNames:
+
+	// NSArray / NSString
+	arrayWithObjectsCount darwin.SEL // arrayWithObjects:count:
+	isEqualToString       darwin.SEL // isEqualToString:
 
 	// NSApplication
 	sharedApplication     darwin.SEL
@@ -108,6 +122,7 @@ var darwinClasses struct {
 	NSUserNotificationCenter darwin.Class
 	NSUserNotification       darwin.Class
 	NSThread                 darwin.Class
+	NSArray                  darwin.Class
 }
 
 func initDarwinSels() {
@@ -116,6 +131,22 @@ func initDarwinSels() {
 		darwinSels.alloc = darwin.RegisterSelector("alloc")
 		darwinSels.init = darwin.RegisterSelector("init")
 		darwinSels.release = darwin.RegisterSelector("release")
+		darwinSels.retain = darwin.RegisterSelector("retain")
+
+		// NSKeyValueObserving
+		darwinSels.addObserverForKeyPath = darwin.RegisterSelector(
+			"addObserver:forKeyPath:options:context:")
+		darwinSels.removeObserverForKeyPath = darwin.RegisterSelector(
+			"removeObserver:forKeyPath:")
+
+		// NSView / NSAppearance
+		darwinSels.effectiveAppearance = darwin.RegisterSelector("effectiveAppearance")
+		darwinSels.bestMatchFromAppearancesWithNames = darwin.RegisterSelector(
+			"bestMatchFromAppearancesWithNames:")
+
+		// NSArray / NSString
+		darwinSels.arrayWithObjectsCount = darwin.RegisterSelector("arrayWithObjects:count:")
+		darwinSels.isEqualToString = darwin.RegisterSelector("isEqualToString:")
 
 		// NSApplication
 		darwinSels.sharedApplication = darwin.RegisterSelector("sharedApplication")
@@ -197,7 +228,83 @@ func initDarwinClasses() {
 		darwinClasses.NSUserNotificationCenter = darwin.GetClass("NSUserNotificationCenter")
 		darwinClasses.NSUserNotification = darwin.GetClass("NSUserNotification")
 		darwinClasses.NSThread = darwin.GetClass("NSThread")
+		darwinClasses.NSArray = darwin.GetClass("NSArray")
 	})
+}
+
+// appearanceObjects holds the Foundation objects used to observe and classify
+// the status bar button's effective appearance. They are created once and
+// retained for the lifetime of the process.
+var appearanceObjects struct {
+	once sync.Once
+
+	keyPath    darwin.ID // @"effectiveAppearance"
+	darkName   darwin.ID // NSAppearanceNameDarkAqua
+	candidates darwin.ID // @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]
+
+	// names backs the C array passed to arrayWithObjects:count:. It is a
+	// package-level variable so its address stays valid during the call.
+	names [2]uintptr
+}
+
+func initAppearanceObjects() {
+	appearanceObjects.once.Do(func() {
+		initDarwinSels()
+		initDarwinClasses()
+
+		// The NSAppearanceName* constants are NSStrings whose values equal
+		// their identifiers.
+		appearanceObjects.keyPath = darwin.NewNSString("effectiveAppearance")
+		lightName := darwin.NewNSString("NSAppearanceNameAqua")
+		if !lightName.IsNil() {
+			defer lightName.Send(darwinSels.release)
+		}
+		appearanceObjects.darkName = darwin.NewNSString("NSAppearanceNameDarkAqua")
+		if lightName.IsNil() || appearanceObjects.darkName.IsNil() {
+			return
+		}
+
+		appearanceObjects.names = [2]uintptr{lightName.Ptr(), appearanceObjects.darkName.Ptr()}
+		// [NSArray arrayWithObjects:names count:2] returns an autoreleased
+		// array that retains its elements; retain the array so it outlives any
+		// autorelease pool, then let the deferred release drop our +1 on
+		// lightName since only the array needs to keep it alive.
+		candidates := darwin.MsgSendPtrPtr(darwin.ID(darwinClasses.NSArray),
+			darwinSels.arrayWithObjectsCount,
+			uintptr(unsafe.Pointer(&appearanceObjects.names[0])), 2)
+		if candidates.IsNil() {
+			return
+		}
+		candidates.Send(darwinSels.retain)
+		appearanceObjects.candidates = candidates
+	})
+}
+
+// isDarkAppearance reports whether view is drawn with a dark appearance.
+//
+// For a status bar button this reflects the menu bar's actual appearance,
+// which depends not only on the system Light/Dark setting but also (since
+// macOS 11) on the desktop picture behind the translucent menu bar.
+func isDarkAppearance(view darwin.ID) bool {
+	initAppearanceObjects()
+	if view.IsNil() || appearanceObjects.candidates.IsNil() {
+		return false
+	}
+
+	// [[view effectiveAppearance] bestMatchFromAppearancesWithNames:candidates]
+	appearance := view.Send(darwinSels.effectiveAppearance)
+	if appearance.IsNil() {
+		return false
+	}
+	best := appearance.SendPtr(darwinSels.bestMatchFromAppearancesWithNames,
+		appearanceObjects.candidates.Ptr())
+	if best.IsNil() {
+		return false
+	}
+
+	// isEqualToString: returns a BOOL in the low byte of the result register;
+	// the remaining bits are unspecified.
+	return best.SendPtr(darwinSels.isEqualToString, appearanceObjects.darkName.Ptr())&0xff != 0
 }
 
 // darwinTray implements PlatformTray using NSStatusBar/NSStatusItem.
@@ -206,15 +313,26 @@ type darwinTray struct {
 
 	// uiMu guards the AppKit object fields below. Worker goroutines read
 	// them for prechecks while the main thread rewrites them in
-	// Show/Hide/destroyOnMainThread and SetIcon/SetTemplateIcon write
-	// iconData, so every access takes uiMu. It is never held while
+	// Show/Hide/destroyOnMainThread and SetIcon/SetTemplateIcon/SetDarkModeIcon
+	// update icon state, so every access takes uiMu. It is never held while
 	// acquiring pendingOps.mu or menuMu, and AppKit sends happen after it
 	// is released.
-	uiMu       sync.Mutex
-	statusItem darwin.ID // NSStatusItem
-	btn        darwin.ID // NSStatusBarButton (from [statusItem button])
-	target     darwin.ID // GoSystrayTarget instance for click action routing
-	iconData   []byte    // stored PNG for recovery after Hide/Show
+	uiMu         sync.Mutex
+	statusItem   darwin.ID // NSStatusItem
+	btn          darwin.ID // NSStatusBarButton (from [statusItem button])
+	target       darwin.ID // GoSystrayTarget instance for click action routing
+	iconData     []byte    // stored PNG for recovery after Hide/Show
+	iconDark     []byte    // optional PNG used when the menu bar is dark
+	iconTemplate bool      // iconData is a template image
+
+	// observingAppearance is true while target observes btn's
+	// effectiveAppearance via KVO. Touched only on the main thread (inside
+	// runOnMain ops and destroyOnMainThread).
+	observingAppearance bool
+
+	// beforeKVODispatch is a test-only hook invoked by handleAppearanceKVO
+	// while holding trayRegistryMu.RLock, right before enqueueing on pendingOps.
+	beforeKVODispatch func()
 
 	callbacks *Callbacks
 
@@ -478,6 +596,24 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 		})
 		darwin.ClassAddMethod(cls, darwinSels.drainUpdates, drainUpdatesIMP, "v@:@")
 
+		// Add observeValueForKeyPath:ofObject:change:context: — the KVO
+		// callback, fired when the status bar button's effectiveAppearance
+		// changes (e.g. light/dark switch or a new desktop picture).
+		// KVO invokes this synchronously on whichever thread mutated the
+		// observed property, so handleAppearanceKVO looks up the tray under
+		// trayRegistryMu.RLock and enqueues the refresh onto pendingOps
+		// (drainUpdates:) instead of touching AppKit inline.
+		// ObjC signature: -(void)observeValueForKeyPath:(NSString*)keyPath
+		//   ofObject:(id)object change:(NSDictionary*)change context:(void*)context
+		//   → "v@:@@@^v"
+		appearanceChangedIMP := ffi.NewCallback(func(self, sel, keyPath, object, change, context uintptr) uintptr {
+			handleAppearanceKVO(self, object)
+			return 0
+		})
+		darwin.ClassAddMethod(cls,
+			darwin.RegisterSelector("observeValueForKeyPath:ofObject:change:context:"),
+			appearanceChangedIMP, "v@:@@@^v")
+
 		darwin.RegisterClassPair(cls)
 		goSystrayTargetClass = cls
 	})
@@ -485,8 +621,62 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 	return goSystrayTargetClass, errGoSystrayTargetClass
 }
 
+// appearanceKVOBeforeLookup is a test-only hook invoked at entry to
+// handleAppearanceKVO before acquiring trayRegistryMu.RLock.
+var appearanceKVOBeforeLookup func()
+
+// handleAppearanceKVO routes a KVO effectiveAppearance notification onto the
+// tray's main-thread ops queue. It holds trayRegistryMu.RLock across
+// postToMain so destroyOnMainThread's write lock waits for any in-flight
+// callback before unregistering and releasing target; if teardown already
+// ran, the map lookup misses and the callback returns without touching self.
+func handleAppearanceKVO(self, object uintptr) {
+	if hook := appearanceKVOBeforeLookup; hook != nil {
+		hook()
+	}
+
+	trayRegistryMu.RLock()
+	t := trayRegistryMap[self]
+	if t == nil {
+		trayRegistryMu.RUnlock()
+		return
+	}
+	if t.beforeKVODispatch != nil {
+		t.beforeKVODispatch()
+	}
+	t.enqueueAppearanceUpdate(darwin.ID(object))
+	trayRegistryMu.RUnlock()
+}
+
+// enqueueAppearanceUpdate queues a main-thread icon refresh for a KVO
+// appearance change on object. It never waits on the op's done channel: KVO
+// callbacks may run on the main thread itself (waiting would deadlock) or on
+// another thread that must not be stalled.
+func (t *darwinTray) enqueueAppearanceUpdate(object darwin.ID) {
+	_, _ = t.postToMain(func() {
+		t.applyAppearanceUpdateOnMain(object)
+	})
+}
+
+// applyAppearanceUpdateOnMain refreshes the tray icon when object is still the
+// tray's current button and an icon is set. MUST be called on the main thread.
+func (t *darwinTray) applyAppearanceUpdateOnMain(object darwin.ID) {
+	t.uiMu.Lock()
+	btn := t.btn
+	hasIcon := len(t.iconData) > 0
+	t.uiMu.Unlock()
+	if btn.IsNil() || object != btn || !hasIcon {
+		return
+	}
+	if err := t.applyIconOnMain(); err != nil {
+		slog.Warn("darwin: icon update after appearance change", "err", err)
+	}
+}
+
 // SetIcon sets the tray icon from PNG bytes.
 // The image is resized to 22x22 points, the standard macOS menu bar icon size.
+// If a dark mode icon is also set, the tray automatically switches between
+// them based on the menu bar appearance.
 func (t *darwinTray) SetIcon(png []byte) error {
 	t.uiMu.Lock()
 	statusItem, btn := t.statusItem, t.btn
@@ -495,26 +685,14 @@ func (t *darwinTray) SetIcon(png []byte) error {
 		return errors.New("darwin: tray not created")
 	}
 
-	t.uiMu.Lock()
-	t.iconData = png
-	t.uiMu.Unlock()
-
 	var ret error
 	t.runOnMain(func() {
 		t.uiMu.Lock()
-		btn := t.btn
+		t.iconData = png
+		t.iconTemplate = false
 		t.uiMu.Unlock()
-		if btn.IsNil() {
-			return // hidden or destroyed while the op was queued
-		}
-		nsImage := createNSImage(png, false)
-		if nsImage.IsNil() {
-			ret = errors.New("darwin: failed to create NSImage from PNG data")
-			return
-		}
 
-		// [button setImage:nsImage]
-		btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		ret = t.applyIconOnMain()
 	})
 
 	return ret
@@ -531,33 +709,119 @@ func (t *darwinTray) SetTemplateIcon(png []byte) error {
 		return errors.New("darwin: tray not created")
 	}
 
-	t.uiMu.Lock()
-	t.iconData = png
-	t.uiMu.Unlock()
-
 	var ret error
 	t.runOnMain(func() {
 		t.uiMu.Lock()
-		btn := t.btn
+		t.iconData = png
+		t.iconTemplate = true
 		t.uiMu.Unlock()
-		if btn.IsNil() {
-			return // hidden or destroyed while the op was queued
-		}
-		nsImage := createNSImage(png, true)
-		if nsImage.IsNil() {
-			ret = errors.New("darwin: failed to create template NSImage")
-			return
-		}
 
-		// [button setImage:nsImage]
-		btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		ret = t.applyIconOnMain()
 	})
 
 	return ret
 }
 
+// SetDarkModeIcon sets an alternative icon displayed when the menu bar has a
+// dark appearance, for icons that cannot be expressed as a template image
+// (e.g. colored icons). The tray switches between this icon and the one set
+// by SetIcon whenever the menu bar appearance changes.
+//
+// The menu bar appearance is observed on the status bar button itself rather
+// than derived from the system Dark Mode setting: since macOS 11 the menu bar
+// is translucent and its appearance also depends on the desktop picture.
+//
+// Template icons adapt automatically, so the dark mode icon is ignored while
+// a template icon is set. Passing nil or an empty slice disables switching.
+func (t *darwinTray) SetDarkModeIcon(png []byte) error {
+	t.uiMu.Lock()
+	statusItem, btn := t.statusItem, t.btn
+	t.uiMu.Unlock()
+	if statusItem.IsNil() || btn.IsNil() {
+		return errors.New("darwin: tray not created")
+	}
+
+	var ret error
+	t.runOnMain(func() {
+		t.uiMu.Lock()
+		t.iconDark = png
+		hasIcon := len(t.iconData) > 0
+		t.uiMu.Unlock()
+
+		t.setObservingAppearanceOnMain(len(png) > 0)
+
+		if !hasIcon {
+			return
+		}
+		ret = t.applyIconOnMain()
+	})
+
+	return ret
+}
+
+// applyIconOnMain sets the button image to the stored icon that matches the
+// button's current effective appearance. MUST be called on the main thread.
+func (t *darwinTray) applyIconOnMain() error {
+	t.uiMu.Lock()
+	btn := t.btn
+	png, dark, template := t.iconData, t.iconDark, t.iconTemplate
+	t.uiMu.Unlock()
+	if btn.IsNil() {
+		return nil // hidden or destroyed while the op was queued
+	}
+
+	if !template && len(dark) > 0 && isDarkAppearance(btn) {
+		png = dark
+	}
+
+	nsImage := createNSImage(png, template)
+	if nsImage.IsNil() {
+		if template {
+			return errors.New("darwin: failed to create template NSImage")
+		}
+		return errors.New("darwin: failed to create NSImage from PNG data")
+	}
+	defer nsImage.Send(darwinSels.release)
+
+	// [button setImage:nsImage] — button retains the image; our +1 from
+	// createNSImage is released on return.
+	btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+
+	return nil
+}
+
+// setObservingAppearanceOnMain adds or removes target as a KVO observer of the
+// status bar button's effectiveAppearance. The observer must be removed before
+// the button is released (Hide, Destroy). MUST be called on the main thread.
+func (t *darwinTray) setObservingAppearanceOnMain(observe bool) {
+	t.uiMu.Lock()
+	btn, target := t.btn, t.target
+	t.uiMu.Unlock()
+	if observe == t.observingAppearance || btn.IsNil() || target.IsNil() {
+		return
+	}
+
+	initAppearanceObjects()
+	if appearanceObjects.keyPath.IsNil() {
+		return
+	}
+
+	if observe {
+		// [btn addObserver:target forKeyPath:@"effectiveAppearance" options:0 context:NULL]
+		darwin.MsgSend4Ptr(btn, darwinSels.addObserverForKeyPath,
+			target.Ptr(), appearanceObjects.keyPath.Ptr(), 0, 0)
+	} else {
+		// [btn removeObserver:target forKeyPath:@"effectiveAppearance"]
+		darwin.MsgSendPtrPtr(btn, darwinSels.removeObserverForKeyPath,
+			target.Ptr(), appearanceObjects.keyPath.Ptr())
+	}
+	t.observingAppearance = observe
+}
+
 // createNSImage creates an NSImage from PNG data, optionally marking it as
 // a template image. The image is resized to 22x22 points.
+// The caller owns the returned +1 reference and should release it after handing
+// it to an AppKit object that retains it.
 func createNSImage(png []byte, template bool) darwin.ID {
 	initDarwinSels()
 	initDarwinClasses()
@@ -1236,14 +1500,16 @@ func (t *darwinTray) Show() error {
 		t.uiMu.Lock()
 		t.statusItem = newItem
 		t.btn = btn
+		hasIcon := len(t.iconData) > 0
+		hasDarkIcon := len(t.iconDark) > 0
 		t.uiMu.Unlock()
 
-		// Restore icon if we had one.
-		t.uiMu.Lock()
-		iconData := t.iconData
-		t.uiMu.Unlock()
-		if len(iconData) > 0 {
-			if err := t.SetIcon(iconData); err != nil {
+		// Resume observing the new button's appearance if a dark icon is set.
+		t.setObservingAppearanceOnMain(hasDarkIcon)
+
+		// Restore icon if we had one, preserving its template/dark variants.
+		if hasIcon {
+			if err := t.applyIconOnMain(); err != nil {
 				slog.Warn("darwin: failed to restore icon after Show", "err", err)
 			}
 		}
@@ -1284,6 +1550,9 @@ func (t *darwinTray) Hide() error {
 		if t.statusBar.IsNil() || statusItem.IsNil() {
 			return // already hidden
 		}
+
+		// The button is released with the status item, so stop observing it first.
+		t.setObservingAppearanceOnMain(false)
 
 		// [statusBar removeStatusItem:statusItem]
 		t.statusBar.SendPtr(darwinSels.removeStatusItem, statusItem.Ptr())
@@ -1379,6 +1648,9 @@ func (t *darwinTray) Destroy() {
 // the release below; the drain runs this after dropping the rest of the
 // batch.
 func (t *darwinTray) destroyOnMainThread() {
+	// Stop observing the button before it and the target are released.
+	t.setObservingAppearanceOnMain(false)
+
 	// Remove the status item from the menu bar.
 	t.uiMu.Lock()
 	statusItem := t.statusItem
