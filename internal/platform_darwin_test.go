@@ -1246,3 +1246,83 @@ func TestSetDarkModeIconAfterDestroyDoesNotBlock(t *testing.T) {
 		t.Errorf("%d ops queued after Destroy", queued)
 	}
 }
+
+// TestDarwinMenuDisabledItems verifies that buildNSMenu disables
+// autoenablesItems on the root menu and submenus and applies initial disabled
+// states to normal, checkbox, radio, and submenu container items, as well as
+// live updates via applyItemUpdate.
+func TestDarwinMenuDisabledItems(t *testing.T) {
+	tray := newTestDarwinTray(t)
+
+	// AppKit's -[NSMenuItem isEnabled] returns NO for items inside a disabled
+	// parent submenu, so test child enabled/disabled items inside an enabled
+	// submenu and test a disabled submenu container separately.
+	sub := NewMenu()
+	subDisabled := sub.Add("Sub Disabled", nil)
+	subDisabled.Disabled = true
+	subEnabled := sub.Add("Sub Enabled", nil)
+
+	disabledSub := NewMenu()
+	disabledSub.Add("Child", nil)
+
+	menu := NewMenu()
+	normalDisabled := menu.Add("Disabled", nil)
+	normalDisabled.Disabled = true
+	normalEnabled := menu.Add("Enabled", nil)
+	checkDisabled := menu.AddCheckbox("Check Disabled", true, nil)
+	checkDisabled.Disabled = true
+	radioDisabled := menu.AddRadio("mode", "Radio Disabled", nil)
+	radioDisabled.Disabled = true
+	subContainer := menu.AddSubmenu("Submenu", sub)
+	disabledSubContainer := menu.AddSubmenu("Disabled Submenu", disabledSub)
+	disabledSubContainer.Disabled = true
+
+	build, err := tray.buildMenuTree(menu)
+	if err != nil {
+		t.Fatalf("buildMenuTree: %v", err)
+	}
+	tray.menuMu.Lock()
+	tray.adoptBuildLocked(build)
+	tray.menuMu.Unlock()
+
+	autoenablesSel := darwin.RegisterSelector("autoenablesItems")
+	isEnabledSel := darwin.RegisterSelector("isEnabled")
+
+	for menuPtr := range build.menus {
+		if (darwin.ID(menuPtr).Send(autoenablesSel) & 0xff) != 0 {
+			t.Errorf("NSMenu %#x still has autoenablesItems=YES", menuPtr)
+		}
+	}
+
+	checkEnabled := func(name string, item *MenuItem, want bool) {
+		t.Helper()
+		nsItem := build.items[item.ID()]
+		if nsItem.IsNil() {
+			t.Fatalf("%s: missing NSMenuItem", name)
+		}
+		got := (nsItem.Send(isEnabledSel) & 0xff) != 0
+		if got != want {
+			t.Errorf("%s: isEnabled = %v, want %v", name, got, want)
+		}
+	}
+
+	checkEnabled("normalDisabled", normalDisabled, false)
+	checkEnabled("normalEnabled", normalEnabled, true)
+	checkEnabled("checkDisabled", checkDisabled, false)
+	checkEnabled("radioDisabled", radioDisabled, false)
+	checkEnabled("subContainer", subContainer, true)
+	checkEnabled("disabledSubContainer", disabledSubContainer, false)
+	checkEnabled("subDisabled", subDisabled, false)
+	checkEnabled("subEnabled", subEnabled, true)
+
+	// Toggling via applyItemUpdate updates enabled state in place.
+	normalDisabled.Disabled = false
+	normalEnabled.Disabled = true
+	disabledSubContainer.Disabled = false
+	tray.applyItemUpdate(normalDisabled.snapshot())
+	tray.applyItemUpdate(normalEnabled.snapshot())
+	tray.applyItemUpdate(disabledSubContainer.snapshot())
+	checkEnabled("normalDisabled after enable", normalDisabled, true)
+	checkEnabled("normalEnabled after disable", normalEnabled, false)
+	checkEnabled("disabledSubContainer after enable", disabledSubContainer, true)
+}
