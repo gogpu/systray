@@ -262,15 +262,7 @@ func (t *linuxTray) Create() error {
 		return fmt.Errorf("export dbusmenu introspection: %w", err)
 	}
 
-	// Register with the StatusNotifierWatcher.
-	if err := t.registerWithWatcher(); err != nil {
-		// Non-fatal: watcher may not be running yet.
-		// The watcher restart goroutine will re-register when it starts.
-		slog.Warn("systray: initial watcher registration failed (watcher may not be running)",
-			"err", err)
-	}
-
-	// Start watching for watcher restarts.
+	// Subscribe before registering so a late watcher cannot be missed.
 	go t.watchWatcherRestart()
 
 	return nil
@@ -301,6 +293,15 @@ func (t *linuxTray) watchWatcherRestart() {
 	ch := make(chan *dbus.Signal, 4)
 	t.conn.Signal(ch)
 	defer t.conn.RemoveSignal(ch)
+
+	// Register with the StatusNotifierWatcher after subscribing so a watcher
+	// that starts concurrently cannot slip between registration and Signal().
+	if err := t.registerWithWatcher(); err != nil {
+		// Non-fatal: watcher may not be running yet.
+		// The loop below will re-register when NameOwnerChanged arrives.
+		slog.Warn("systray: initial watcher registration failed (watcher may not be running)",
+			"err", err)
+	}
 
 	for {
 		select {
