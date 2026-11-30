@@ -66,11 +66,12 @@ type linuxTray struct {
 	trayID    TrayID
 	callbacks *Callbacks
 
-	menu       *Menu
-	menuItems  map[int32]*MenuItem // stable dbus id -> item for Event dispatch
-	itemIDs    map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
-	nextMenuID int32               // monotonic, never reset or reused (0 is the root)
-	menuRev    uint32              // layout revision for dbusmenu
+	menu        *Menu
+	menuItems   map[int32]*MenuItem // stable dbus id -> item for Event dispatch
+	itemIDs     map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
+	itemHasIcon map[int32]bool      // dbus menu item IDs that currently have icon-data set
+	nextMenuID  int32               // monotonic, never reset or reused (0 is the root)
+	menuRev     uint32              // layout revision for dbusmenu
 
 	iconPixmap []dbusPixmap // cached ARGB pixmap
 	tooltip    string
@@ -84,12 +85,13 @@ type linuxTray struct {
 // NewPlatformTray creates a Linux system tray implementation via D-Bus SNI.
 func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 	return &linuxTray{
-		callbacks:  callbacks,
-		menuItems:  make(map[int32]*MenuItem),
-		itemIDs:    make(map[uint32]int32),
-		nextMenuID: 1,
-		status:     sniStatusPassive,
-		quit:       make(chan struct{}),
+		callbacks:   callbacks,
+		menuItems:   make(map[int32]*MenuItem),
+		itemIDs:     make(map[uint32]int32),
+		itemHasIcon: make(map[int32]bool),
+		nextMenuID:  1,
+		status:      sniStatusPassive,
+		quit:        make(chan struct{}),
 	}
 }
 
@@ -401,6 +403,11 @@ func (t *linuxTray) SetMenu(menu *Menu) error {
 			delete(t.itemIDs, itemID)
 		}
 	}
+	for id := range t.itemHasIcon {
+		if _, ok := t.menuItems[id]; !ok {
+			delete(t.itemHasIcon, id)
+		}
+	}
 	t.menuRev++
 	rev := t.menuRev
 	t.mu.Unlock()
@@ -441,6 +448,14 @@ func (t *linuxTray) registerMenuItemsSeen(items []*MenuItem, seen map[uint32]str
 		}
 		seen[itemID] = struct{}{}
 		t.menuItems[id] = item
+		if t.itemHasIcon == nil {
+			t.itemHasIcon = make(map[int32]bool)
+		}
+		if len(item.snapshot().icon) > 0 {
+			t.itemHasIcon[id] = true
+		} else {
+			delete(t.itemHasIcon, id)
+		}
 		if item.Type == MenuItemSubmenu && item.Submenu != nil {
 			t.registerMenuItemsSeen(item.Submenu.Items, seen)
 		}
@@ -464,18 +479,42 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 		return nil
 	}
 
-	t.mu.RLock()
+	updated, removed, ok := t.buildItemUpdate(item)
+	if !ok {
+		return nil
+	}
+
+	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+}
+
+func (t *linuxTray) buildItemUpdate(item menuItemSnapshot) ([]menuItemProps, []menuItemRemovedProps, bool) {
+	t.mu.Lock()
 	menuID, ok := t.itemIDs[item.id]
 	if ok {
 		// The item's ID is permanent while it is in the menu, but it must
 		// still be part of the current menu for an in-place update to apply.
 		_, ok = t.menuItems[menuID]
 	}
-	t.mu.RUnlock()
 	if !ok {
-		return nil
+		t.mu.Unlock()
+		return nil, nil, false
 	}
+	hadIcon := t.itemHasIcon[menuID]
+	if len(item.icon) > 0 {
+		if t.itemHasIcon == nil {
+			t.itemHasIcon = make(map[int32]bool)
+		}
+		t.itemHasIcon[menuID] = true
+	} else if hadIcon {
+		delete(t.itemHasIcon, menuID)
+	}
+	t.mu.Unlock()
 
+	updated, removed := menuItemUpdatePayload(menuID, item, hadIcon)
+	return updated, removed, true
+}
+
+func menuItemUpdatePayload(menuID int32, item menuItemSnapshot, hadIcon bool) ([]menuItemProps, []menuItemRemovedProps) {
 	props := make(map[string]dbus.Variant)
 	props["label"] = dbus.MakeVariant(item.label)
 	if item.disabled {
@@ -490,14 +529,16 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 			props["toggle-state"] = dbus.MakeVariant(int32(0))
 		}
 	}
+	removed := []menuItemRemovedProps{}
 	if len(item.icon) > 0 {
 		props["icon-data"] = dbus.MakeVariant(item.icon)
+	} else if hadIcon {
+		removed = append(removed, menuItemRemovedProps{ID: menuID, Props: []string{"icon-data"}})
 	}
 
 	updated := []menuItemProps{{ID: menuID, Props: props}}
-	removed := []menuItemRemovedProps{}
 
-	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+	return updated, removed
 }
 
 // SetAppName sets the application name used in D-Bus Notify calls.
