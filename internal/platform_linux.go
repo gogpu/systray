@@ -551,6 +551,8 @@ func (t *linuxTray) Destroy() {
 		if err := t.conn.Close(); err != nil {
 			slog.Warn("systray: Close connection failed", "err", err)
 		}
+		t.conn = nil
+		t.props = nil
 	}
 
 	// Unblock Run().

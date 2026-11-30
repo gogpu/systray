@@ -23,6 +23,7 @@ func New() *SystemTray {
 	platform := internal.NewPlatformTray(&t.impl.Callbacks)
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
+		platform.Destroy()
 		return t
 	}
 	return t
