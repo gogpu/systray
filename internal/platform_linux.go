@@ -434,6 +434,12 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 		return nil
 	}
 
+	updated, removed := menuItemUpdatePayload(dbusID, item)
+
+	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+}
+
+func menuItemUpdatePayload(dbusID int32, item menuItemSnapshot) ([]menuItemProps, []menuItemRemovedProps) {
 	props := make(map[string]dbus.Variant)
 	props["label"] = dbus.MakeVariant(item.label)
 	if item.disabled {
@@ -448,14 +454,16 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 			props["toggle-state"] = dbus.MakeVariant(int32(0))
 		}
 	}
+	removed := []menuItemRemovedProps{}
 	if len(item.icon) > 0 {
 		props["icon-data"] = dbus.MakeVariant(item.icon)
+	} else {
+		removed = append(removed, menuItemRemovedProps{ID: dbusID, Props: []string{"icon-data"}})
 	}
 
 	updated := []menuItemProps{{ID: dbusID, Props: props}}
-	removed := []menuItemRemovedProps{}
 
-	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+	return updated, removed
 }
 
 // SetAppName sets the application name used in D-Bus Notify calls.
