@@ -1269,8 +1269,8 @@ func (t *win32Tray) showContextMenu() {
 	item := t.endPopup(uint32(ret), state)
 
 	// Dispatch outside the lock: the callback may call SetMenu/UpdateItem.
-	if item != nil && item.OnClick != nil {
-		item.OnClick()
+	if item != nil {
+		item.InvokeClick()
 	}
 }
 
