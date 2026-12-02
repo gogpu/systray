@@ -1,6 +1,7 @@
 package systray
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gogpu/systray/internal"
@@ -22,18 +23,34 @@ func newTestTray(t *testing.T) (*SystemTray, *testPlatform) {
 
 // testPlatform implements internal.PlatformTray and internal.MenuItemUpdater for testing.
 type testPlatform struct {
-	created         bool
-	icon            []byte
-	tooltip         string
-	menu            *internal.Menu
-	visible         bool
-	destroyed       bool
-	notifTitle      string
-	notifMsg        string
-	lastUpdatedItem *internal.MenuItem
+	created           bool
+	createErr         error
+	externalID        string
+	idAtCreate        string
+	callbacks         *internal.Callbacks
+	callbacksAtCreate bool
+	icon              []byte
+	tooltip           string
+	menu              *internal.Menu
+	visible           bool
+	destroyed         bool
+	notifTitle        string
+	notifMsg          string
+	lastUpdatedItem   *internal.MenuItem
 }
 
-func (m *testPlatform) Create() error                     { m.created = true; return nil }
+func (m *testPlatform) SetExternalID(id string) { m.externalID = id }
+func (m *testPlatform) Create() error {
+	m.created = true
+	m.idAtCreate = m.externalID
+	m.callbacksAtCreate = m.callbacks != nil &&
+		m.callbacks.OnClick != nil &&
+		m.callbacks.OnDoubleClick != nil &&
+		m.callbacks.OnRightClick != nil &&
+		m.callbacks.OnMenuOpen != nil &&
+		m.callbacks.OnMenuClose != nil
+	return m.createErr
+}
 func (m *testPlatform) SetIcon(png []byte) error          { m.icon = png; return nil }
 func (m *testPlatform) SetTooltip(text string) error      { m.tooltip = text; return nil }
 func (m *testPlatform) SetMenu(menu *internal.Menu) error { m.menu = menu; return nil }
@@ -528,5 +545,101 @@ func TestMenuItem_ID_Unique(t *testing.T) {
 
 	if item1.impl.ID() == item2.impl.ID() {
 		t.Error("menu items should have unique IDs")
+	}
+}
+
+// --- Options and menu lifecycle tests ---
+
+func TestSystemTray_OnMenuOpenAndClose(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	opened := false
+	closed := false
+	if got := tray.OnMenuOpen(func() { opened = true }); got != tray {
+		t.Error("OnMenuOpen should return the same *SystemTray for chaining")
+	}
+	if got := tray.OnMenuClose(func() { closed = true }); got != tray {
+		t.Error("OnMenuClose should return the same *SystemTray for chaining")
+	}
+
+	tray.impl.Callbacks.OnMenuOpen()
+	tray.impl.Callbacks.OnMenuClose()
+	if !opened {
+		t.Error("OnMenuOpen callback was not invoked")
+	}
+	if !closed {
+		t.Error("OnMenuClose callback was not invoked")
+	}
+}
+
+func TestNewWithOptions_PreCreateIDAndCallbacks(t *testing.T) {
+	t.Parallel()
+
+	var mock *testPlatform
+	var clickCount, dblClickCount, rightClickCount, openCount, closeCount int
+
+	tray, err := newWithPlatform(Options{
+		ID:            "com.example.metrixbar.tray1",
+		OnClick:       func() { clickCount++ },
+		OnDoubleClick: func() { dblClickCount++ },
+		OnRightClick:  func() { rightClickCount++ },
+		OnMenuOpen:    func() { openCount++ },
+		OnMenuClose:   func() { closeCount++ },
+	}, func(cb *internal.Callbacks) internal.PlatformTray {
+		mock = &testPlatform{callbacks: cb}
+		return mock
+	})
+	if err != nil {
+		t.Fatalf("newWithPlatform returned unexpected error: %v", err)
+	}
+	if tray == nil || tray.ID() == 0 {
+		t.Fatal("expected valid tray with non-zero ID")
+	}
+	if !mock.created {
+		t.Fatal("platform.Create was not called")
+	}
+	if mock.idAtCreate != "com.example.metrixbar.tray1" {
+		t.Errorf("external ID at Create = %q, want %q", mock.idAtCreate, "com.example.metrixbar.tray1")
+	}
+	if !mock.callbacksAtCreate {
+		t.Error("all callbacks from Options should be wired before platform.Create runs")
+	}
+
+	mock.callbacks.OnClick()
+	mock.callbacks.OnDoubleClick()
+	mock.callbacks.OnRightClick()
+	mock.callbacks.OnMenuOpen()
+	mock.callbacks.OnMenuClose()
+	if clickCount != 1 || dblClickCount != 1 || rightClickCount != 1 || openCount != 1 || closeCount != 1 {
+		t.Errorf("callback counts = (%d,%d,%d,%d,%d), want all 1",
+			clickCount, dblClickCount, rightClickCount, openCount, closeCount)
+	}
+
+	// Verify setter updates remain visible via the shared Callbacks pointer.
+	updatedOpen := false
+	tray.OnMenuOpen(func() { updatedOpen = true })
+	mock.callbacks.OnMenuOpen()
+	if !updatedOpen {
+		t.Error("updated OnMenuOpen callback not visible through shared Callbacks pointer")
+	}
+}
+
+func TestNewWithOptions_CreateErrorDestroysPartialResources(t *testing.T) {
+	t.Parallel()
+
+	wantErr := errors.New("session dbus unavailable")
+	var mock *testPlatform
+
+	_, err := newWithPlatform(Options{ID: "com.example.fail"}, func(cb *internal.Callbacks) internal.PlatformTray {
+		mock = &testPlatform{callbacks: cb, createErr: wantErr}
+		return mock
+	})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("err = %v, want %v", err, wantErr)
+	}
+	if !mock.destroyed {
+		t.Error("platform.Destroy should be called when Create fails")
 	}
 }

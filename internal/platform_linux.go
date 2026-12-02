@@ -59,12 +59,13 @@ type dbusTooltip struct {
 // with AppIndicator, XFCE, Cinnamon, MATE, etc.) and replaces the legacy
 // XEmbed system tray.
 type linuxTray struct {
-	conn      *dbus.Conn
-	props     *prop.Properties
-	menuProps *prop.Properties
-	busName   string
-	trayID    TrayID
-	callbacks *Callbacks
+	conn       *dbus.Conn
+	props      *prop.Properties
+	menuProps  *prop.Properties
+	busName    string
+	externalID string
+	trayID     TrayID
+	callbacks  *Callbacks
 
 	menu      *Menu
 	menuItems map[int32]*MenuItem // dbus id -> item for Event dispatch
@@ -89,6 +90,11 @@ func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 		status:    sniStatusPassive,
 		quit:      make(chan struct{}),
 	}
+}
+
+// SetExternalID assigns a stable StatusNotifierItem Id across launches.
+func (t *linuxTray) SetExternalID(id string) {
+	t.externalID = id
 }
 
 // Create connects to the session D-Bus, registers the SNI bus name, exports
@@ -120,11 +126,16 @@ func (t *linuxTray) Create() error {
 		return fmt.Errorf("export SNI service: %w", err)
 	}
 
+	sniID := t.externalID
+	if sniID == "" {
+		sniID = t.busName
+	}
+
 	// Export SNI properties.
 	sniProps, err := prop.Export(conn, sniPath, prop.Map{
 		sniInterface: {
 			"Category":      {Value: "ApplicationStatus", Writable: false, Emit: prop.EmitConst, Callback: nil},
-			"Id":            {Value: t.busName, Writable: false, Emit: prop.EmitConst, Callback: nil},
+			"Id":            {Value: sniID, Writable: false, Emit: prop.EmitConst, Callback: nil},
 			"Title":         {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"Status":        {Value: sniStatusPassive, Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"IconName":      {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},
@@ -803,9 +814,21 @@ func (m *dbusMenuService) GetGroupProperties(ids []int32, propertyNames []string
 	return result, nil
 }
 
-// Event handles a menu item activation event from the DE.
+// Event handles menu item activation and menu open/close lifecycle events from the DE.
 func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
-	if eventID != "clicked" {
+	switch eventID {
+	case "opened":
+		if id == 0 && m.tray.callbacks != nil && m.tray.callbacks.OnMenuOpen != nil {
+			m.tray.callbacks.OnMenuOpen()
+		}
+		return nil
+	case "closed":
+		if id == 0 && m.tray.callbacks != nil && m.tray.callbacks.OnMenuClose != nil {
+			m.tray.callbacks.OnMenuClose()
+		}
+		return nil
+	case "clicked":
+	default:
 		return nil
 	}
 

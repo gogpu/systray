@@ -38,4 +38,6 @@ type Callbacks struct {
 	OnClick       func()
 	OnDoubleClick func()
 	OnRightClick  func()
+	OnMenuOpen    func()
+	OnMenuClose   func()
 }

@@ -23,3 +23,13 @@ func TestShouldStopDarwinApplication(t *testing.T) {
 		})
 	}
 }
+
+func TestDarwinTraySetExternalID(t *testing.T) {
+	t.Parallel()
+
+	tray := NewPlatformTray(&Callbacks{}).(*darwinTray)
+	tray.SetExternalID("com.example.tray")
+	if tray.externalID != "com.example.tray" {
+		t.Errorf("externalID = %q, want %q", tray.externalID, "com.example.tray")
+	}
+}

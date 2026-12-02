@@ -1001,6 +1001,10 @@ func (t *win32Tray) showContextMenu() {
 	// Return value is non-fatal (window may already be foreground).
 	_, _, _ = procSetForegroundWindow.Call(t.hwnd)
 
+	if t.callbacks != nil && t.callbacks.OnMenuOpen != nil {
+		t.callbacks.OnMenuOpen()
+	}
+
 	// Show menu and wait for selection. TPM_RETURNCMD makes TrackPopupMenu
 	// return the selected item ID instead of posting WM_COMMAND.
 	flags := uintptr(tpmLeftAlign | tpmRightButton | tpmReturnCmd | tpmNoNotify)
@@ -1018,6 +1022,10 @@ func (t *win32Tray) showContextMenu() {
 	// Fixes the dismiss-on-second-click problem.
 	// Return value is non-fatal.
 	_, _, _ = procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
+
+	if t.callbacks != nil && t.callbacks.OnMenuClose != nil {
+		t.callbacks.OnMenuClose()
+	}
 
 	// Dispatch via globally unique command ID → MenuItem map.
 	if ret > 0 {
