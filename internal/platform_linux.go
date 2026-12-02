@@ -817,9 +817,7 @@ func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, tim
 		return nil
 	}
 
-	if item.OnClick != nil {
-		item.OnClick()
-	}
+	item.InvokeClick()
 
 	return nil
 }

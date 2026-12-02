@@ -136,6 +136,23 @@ func (item *MenuItem) SetIcon(png []byte) {
 	}
 }
 
+// SetOnClick replaces the click handler in place in a thread-safe manner.
+func (item *MenuItem) SetOnClick(fn func()) {
+	item.mu.Lock()
+	item.OnClick = fn
+	item.mu.Unlock()
+}
+
+// InvokeClick invokes the current click handler if set.
+func (item *MenuItem) InvokeClick() {
+	item.mu.Lock()
+	fn := item.OnClick
+	item.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // setUpdater wires a platform dispatch for live updates. Called by SetMenu.
 func (item *MenuItem) setUpdater(u menuItemSnapshotUpdater) {
 	item.mu.Lock()
