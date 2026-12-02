@@ -13,19 +13,62 @@ type SystemTray struct {
 	impl *internal.Tray
 }
 
+// Options configures a SystemTray before the platform publishes the tray icon.
+type Options struct {
+	// ID sets a stable platform identifier across launches when supported
+	// (Linux StatusNotifierItem Id, macOS NSStatusItem autosaveName).
+	ID            string
+	OnClick       func()
+	OnDoubleClick func()
+	OnRightClick  func()
+	OnMenuOpen    func()
+	OnMenuClose   func()
+}
+
 // New creates a new system tray icon.
+// Errors during platform creation are ignored for backwards compatibility; use
+// NewWithOptions to handle initialization errors explicitly.
 func New() *SystemTray {
+	t, _ := newWithPlatform(Options{}, internal.NewPlatformTray)
+	return t
+}
+
+// NewWithOptions creates a new system tray icon configured with opts,
+// returning any platform initialization error and releasing partial resources
+// if Create fails.
+func NewWithOptions(opts Options) (*SystemTray, error) {
+	t, err := newWithPlatform(opts, internal.NewPlatformTray)
+	if err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+func newWithPlatform(opts Options, createPlatform func(*internal.Callbacks) internal.PlatformTray) (*SystemTray, error) {
 	t := &SystemTray{}
 	t.impl = &internal.Tray{
 		ID: internal.NewTrayID(),
+		Callbacks: internal.Callbacks{
+			OnClick:       opts.OnClick,
+			OnDoubleClick: opts.OnDoubleClick,
+			OnRightClick:  opts.OnRightClick,
+			OnMenuOpen:    opts.OnMenuOpen,
+			OnMenuClose:   opts.OnMenuClose,
+		},
 	}
-	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick.
-	platform := internal.NewPlatformTray(&t.impl.Callbacks)
+	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick/OnMenuOpen/OnMenuClose.
+	platform := createPlatform(&t.impl.Callbacks)
+	if opts.ID != "" {
+		if setter, ok := platform.(interface{ SetExternalID(string) }); ok {
+			setter.SetExternalID(opts.ID)
+		}
+	}
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
-		return t
+		platform.Destroy()
+		return t, err
 	}
-	return t
+	return t, nil
 }
 
 // ID returns the unique identifier for this tray icon.
@@ -93,6 +136,18 @@ func (t *SystemTray) OnDoubleClick(fn func()) *SystemTray {
 // OnRightClick registers a right-click handler.
 func (t *SystemTray) OnRightClick(fn func()) *SystemTray {
 	t.impl.Callbacks.OnRightClick = fn
+	return t
+}
+
+// OnMenuOpen registers a handler called when the root tray menu opens.
+func (t *SystemTray) OnMenuOpen(fn func()) *SystemTray {
+	t.impl.Callbacks.OnMenuOpen = fn
+	return t
+}
+
+// OnMenuClose registers a handler called when the root tray menu closes.
+func (t *SystemTray) OnMenuClose(fn func()) *SystemTray {
+	t.impl.Callbacks.OnMenuClose = fn
 	return t
 }
 

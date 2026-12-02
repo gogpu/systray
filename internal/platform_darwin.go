@@ -49,8 +49,9 @@ var darwinSels struct {
 	removeStatusItem  darwin.SEL // removeStatusItem:
 
 	// NSStatusItem
-	button  darwin.SEL
-	setMenu darwin.SEL // setMenu:
+	button          darwin.SEL
+	setMenu         darwin.SEL // setMenu:
+	setAutosaveName darwin.SEL // setAutosaveName:
 
 	// NSStatusBarButton (NSButton subclass)
 	setImage   darwin.SEL // setImage:
@@ -68,6 +69,7 @@ var darwinSels struct {
 	addItem                     darwin.SEL // addItem:
 	separatorItem               darwin.SEL
 	setSubmenu                  darwin.SEL // setSubmenu:
+	setDelegate                 darwin.SEL // setDelegate:
 	initWithTitleActionKeyEquiv darwin.SEL // initWithTitle:action:keyEquivalent:
 	setState                    darwin.SEL // setState:
 	setEnabled                  darwin.SEL // setEnabled:
@@ -128,6 +130,7 @@ func initDarwinSels() {
 		// NSStatusItem
 		darwinSels.button = darwin.RegisterSelector("button")
 		darwinSels.setMenu = darwin.RegisterSelector("setMenu:")
+		darwinSels.setAutosaveName = darwin.RegisterSelector("setAutosaveName:")
 
 		// NSStatusBarButton (NSButton)
 		darwinSels.setImage = darwin.RegisterSelector("setImage:")
@@ -145,6 +148,7 @@ func initDarwinSels() {
 		darwinSels.addItem = darwin.RegisterSelector("addItem:")
 		darwinSels.separatorItem = darwin.RegisterSelector("separatorItem")
 		darwinSels.setSubmenu = darwin.RegisterSelector("setSubmenu:")
+		darwinSels.setDelegate = darwin.RegisterSelector("setDelegate:")
 		darwinSels.initWithTitleActionKeyEquiv = darwin.RegisterSelector(
 			"initWithTitle:action:keyEquivalent:")
 		darwinSels.setState = darwin.RegisterSelector("setState:")
@@ -189,8 +193,9 @@ type darwinTray struct {
 	nsMenu     darwin.ID // NSMenu attached to the status item
 	target     darwin.ID // GoSystrayTarget instance for click action routing
 
-	callbacks *Callbacks
-	iconData  []byte // stored PNG for recovery after Hide/Show
+	callbacks  *Callbacks
+	externalID string // stable NSStatusItem autosaveName across launches
+	iconData   []byte // stored PNG for recovery after Hide/Show
 
 	// menuActions maps menu item indices to their callbacks.
 	// Populated when SetMenu builds the NSMenu hierarchy.
@@ -250,6 +255,11 @@ func ensureNSApplicationLaunched() {
 	nsApp.Send(darwinSels.finishLaunching)
 }
 
+// SetExternalID assigns a stable NSStatusItem autosaveName across launches.
+func (t *darwinTray) SetExternalID(id string) {
+	t.externalID = id
+}
+
 // Create initializes the NSStatusBar item and sets up click handling.
 func (t *darwinTray) Create() error {
 	// NSApplication must be launched before creating the status item;
@@ -268,6 +278,12 @@ func (t *darwinTray) Create() error {
 	t.statusItem = t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
 	if t.statusItem.IsNil() {
 		return errors.New("darwin: failed to create NSStatusItem")
+	}
+	if t.externalID != "" {
+		nsID := darwin.NewNSString(t.externalID)
+		if !nsID.IsNil() {
+			t.statusItem.SendPtr(darwinSels.setAutosaveName, nsID.Ptr())
+		}
 	}
 
 	// Get the button associated with the status item.
@@ -372,6 +388,29 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 			return 0
 		})
 		darwin.ClassAddMethod(cls, darwin.RegisterSelector("drainUpdates:"), drainUpdatesIMP, "v@:@")
+
+		// NSMenuDelegate methods for menu open/close lifecycle hooks.
+		menuWillOpenIMP := ffi.NewCallback(func(self, sel, menu uintptr) uintptr {
+			trayRegistryMu.RLock()
+			t := trayRegistryMap[self]
+			trayRegistryMu.RUnlock()
+			if t != nil && t.callbacks != nil && t.callbacks.OnMenuOpen != nil {
+				t.callbacks.OnMenuOpen()
+			}
+			return 0
+		})
+		darwin.ClassAddMethod(cls, darwin.RegisterSelector("menuWillOpen:"), menuWillOpenIMP, "v@:@")
+
+		menuDidCloseIMP := ffi.NewCallback(func(self, sel, menu uintptr) uintptr {
+			trayRegistryMu.RLock()
+			t := trayRegistryMap[self]
+			trayRegistryMu.RUnlock()
+			if t != nil && t.callbacks != nil && t.callbacks.OnMenuClose != nil {
+				t.callbacks.OnMenuClose()
+			}
+			return 0
+		})
+		darwin.ClassAddMethod(cls, darwin.RegisterSelector("menuDidClose:"), menuDidCloseIMP, "v@:@")
 
 		darwin.RegisterClassPair(cls)
 		goSystrayTargetClass = cls
@@ -480,6 +519,9 @@ func (t *darwinTray) SetMenu(menu *Menu) error {
 	if menu == nil {
 		// Remove the menu. When no menu is set, the button action (trayClicked:)
 		// fires on click.
+		if !t.nsMenu.IsNil() {
+			t.nsMenu.SendPtr(darwinSels.setDelegate, 0)
+		}
 		t.statusItem.SendPtr(darwinSels.setMenu, 0)
 		t.nsMenu = 0
 		return nil
@@ -496,6 +538,13 @@ func (t *darwinTray) SetMenu(menu *Menu) error {
 	nsMenu := t.buildNSMenu("", menu, &counter)
 	if nsMenu.IsNil() {
 		return errors.New("darwin: failed to build NSMenu")
+	}
+
+	if !t.nsMenu.IsNil() {
+		t.nsMenu.SendPtr(darwinSels.setDelegate, 0)
+	}
+	if !t.target.IsNil() {
+		nsMenu.SendPtr(darwinSels.setDelegate, t.target.Ptr())
 	}
 
 	t.nsMenu = nsMenu
@@ -757,6 +806,12 @@ func (t *darwinTray) Show() error {
 	if t.statusItem.IsNil() {
 		return errors.New("darwin: failed to re-create NSStatusItem")
 	}
+	if t.externalID != "" {
+		nsID := darwin.NewNSString(t.externalID)
+		if !nsID.IsNil() {
+			t.statusItem.SendPtr(darwinSels.setAutosaveName, nsID.Ptr())
+		}
+	}
 
 	t.btn = t.statusItem.Send(darwinSels.button)
 
@@ -888,6 +943,11 @@ func (t *darwinTray) destroyOnMainThread() {
 		lastTray = shouldStopDarwinApplication(len(trayRegistryMap))
 		nsApp = runningNSApp
 		trayRegistryMu.Unlock()
+	}
+
+	// Detach delegate before releasing the target so AppKit never calls a freed delegate.
+	if !t.nsMenu.IsNil() {
+		t.nsMenu.SendPtr(darwinSels.setDelegate, 0)
 	}
 
 	// Release ObjC objects.
