@@ -85,6 +85,12 @@ const (
 const (
 	miimState  = 0x00000001
 	miimString = 0x00000040
+	miimFType  = 0x00000100
+)
+
+// Menu item fType flags.
+const (
+	mftRadioCheck = 0x00000200
 )
 
 // SetMenuItemInfoW fState flags.
@@ -795,7 +801,7 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu) error {
 			t.itemPos[item.ID()] = uint32(pos)
 			pos++
 
-		default: // MenuItemNormal, MenuItemCheckbox
+		default: // MenuItemNormal, MenuItemCheckbox, MenuItemRadio
 			label, err := windows.UTF16PtrFromString(snapshot.label)
 			if err != nil {
 				return fmt.Errorf("utf16 menu label %q: %w", snapshot.label, err)
@@ -817,6 +823,15 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu) error {
 			)
 			if ret == 0 {
 				return fmt.Errorf("AppendMenuW item %q failed", snapshot.label)
+			}
+			if snapshot.itemType == MenuItemRadio {
+				mii := menuItemInfoW{
+					cbSize: uint32(unsafe.Sizeof(menuItemInfoW{})),
+					fMask:  miimFType,
+					fType:  mftRadioCheck,
+				}
+				// Best-effort radio bullet style; item remains functional as checked if unsupported.
+				_, _, _ = procSetMenuItemInfoW.Call(hmenu, uintptr(cmdID), 0, uintptr(unsafe.Pointer(&mii)))
 			}
 			t.itemIDs[item.ID()] = cmdID
 			t.itemHMenus[item.ID()] = hmenu

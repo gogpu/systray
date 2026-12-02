@@ -12,10 +12,11 @@ const (
 	MenuItemCheckbox  = internal.MenuItemCheckbox
 	MenuItemSeparator = internal.MenuItemSeparator
 	MenuItemSubmenu   = internal.MenuItemSubmenu
+	MenuItemRadio     = internal.MenuItemRadio
 )
 
 // MenuItem represents a single item in a context menu.
-// Use SetLabel, SetChecked, SetDisabled, SetIcon for dynamic updates.
+// Use SetLabel, SetChecked, SetDisabled, SetIcon, SetShortcut for dynamic updates.
 type MenuItem struct {
 	impl *internal.MenuItem
 }
@@ -50,6 +51,13 @@ func (item *MenuItem) SetIcon(png []byte) {
 	item.impl.SetIcon(png)
 }
 
+// SetShortcut sets shortcut metadata (X11 key names for Linux DBusMenu).
+// The caller is responsible for parsing accelerators and handling key events.
+// Passing no keys clears the shortcut.
+func (item *MenuItem) SetShortcut(keys ...string) {
+	item.impl.SetShortcut(keys...)
+}
+
 // Menu represents a context menu for a system tray icon.
 type Menu struct {
 	impl *internal.Menu
@@ -69,6 +77,13 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 // AddCheckbox appends a checkbox menu item and returns it for dynamic updates.
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
 	item := m.impl.AddCheckbox(label, checked, onClick)
+	return &MenuItem{impl: item}
+}
+
+// AddRadio appends a radio menu item and returns it for dynamic updates.
+// The caller manages checked state and mutual exclusion between items.
+func (m *Menu) AddRadio(label string, checked bool, onClick func()) *MenuItem {
+	item := m.impl.AddRadio(label, checked, onClick)
 	return &MenuItem{impl: item}
 }
 

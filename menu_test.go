@@ -307,3 +307,29 @@ func TestMenuItem_SetIcon_Public(t *testing.T) {
 		t.Errorf("icon length = %d, want 2", len(item.impl.Icon))
 	}
 }
+
+func TestMenuRadioAndShortcutPublicAPI(t *testing.T) {
+	t.Parallel()
+
+	called := false
+	item := NewMenu().AddRadio("Mode", true, func() { called = true })
+	if item.impl.Type != MenuItemRadio || !item.IsChecked() {
+		t.Fatalf("radio type/state = %d/%v", item.impl.Type, item.IsChecked())
+	}
+	item.impl.OnClick()
+	if !called {
+		t.Fatal("radio callback was not invoked")
+	}
+	item.SetChecked(false)
+	if item.IsChecked() {
+		t.Fatal("radio checked state was not updated")
+	}
+	item.SetShortcut("Control", "m")
+	if len(item.impl.Shortcut) != 2 || item.impl.Shortcut[0] != "Control" || item.impl.Shortcut[1] != "m" {
+		t.Fatalf("shortcut = %v, want [Control m]", item.impl.Shortcut)
+	}
+	item.SetShortcut()
+	if len(item.impl.Shortcut) != 0 {
+		t.Fatalf("cleared shortcut = %v", item.impl.Shortcut)
+	}
+}

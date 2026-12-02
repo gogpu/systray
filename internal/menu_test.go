@@ -591,3 +591,82 @@ func (u *mockUpdater) UpdateItem(item *MenuItem) error {
 	}
 	return nil
 }
+
+func TestMenuRadioStateIsCallerManaged(t *testing.T) {
+	t.Parallel()
+
+	menu := NewMenu()
+	called := false
+	first := menu.AddRadio("First", true, func() { called = true })
+	second := menu.AddRadio("Second", false, nil)
+	checkbox := menu.AddCheckbox("Checkbox", true, nil)
+	if first.Type != MenuItemRadio || second.Type != MenuItemRadio || first.Type == checkbox.Type {
+		t.Fatal("radio items must have a distinct type from checkbox items")
+	}
+	if first.Label != "First" || first.ID() == 0 || first == second || first.ID() == second.ID() {
+		t.Fatal("radio items must retain their labels and unique identities")
+	}
+	if len(menu.Items) != 3 || menu.Items[0] != first || menu.Items[1] != second {
+		t.Fatal("radio items were not appended to the menu")
+	}
+	first.OnClick()
+	second.SetChecked(true)
+	if !called || !first.IsChecked() || !second.IsChecked() {
+		t.Fatal("radio callback and setters must leave mutual exclusion to the caller")
+	}
+	first.SetChecked(false)
+	if first.IsChecked() || !second.IsChecked() || !checkbox.IsChecked() {
+		t.Fatal("changing one radio item must preserve other items' checked states")
+	}
+}
+
+func TestMenuItemShortcutSnapshotsOwnKeys(t *testing.T) {
+	t.Parallel()
+
+	item := NewMenu().Add("Shortcut", nil)
+	updater := &blockingSnapshotUpdater{
+		entered:  make(chan struct{}),
+		release:  make(chan struct{}),
+		observed: make(chan menuItemSnapshot, 2),
+	}
+	setMenuSnapshotUpdater(&Menu{Items: []*MenuItem{item}}, updater)
+
+	keys := []string{"Control", "m"}
+	done := make(chan struct{})
+	go func() {
+		item.SetShortcut(keys...)
+		close(done)
+	}()
+
+	<-updater.entered
+	keys[0] = "Alt"
+	snapshot := item.snapshot()
+	snapshot.shortcut[1] = "x"
+	item.SetShortcut()
+	close(updater.release)
+	<-done
+
+	var queued, cleared menuItemSnapshot
+	for range 2 {
+		update := <-updater.observed
+		if len(update.shortcut) == 0 {
+			cleared = update
+		} else {
+			queued = update
+		}
+	}
+	if len(queued.shortcut) != 2 || queued.shortcut[0] != "Control" || queued.shortcut[1] != "m" {
+		t.Fatalf("queued shortcut = %v, want mutation-time owned copy [Control m]", queued.shortcut)
+	}
+	if cleared.id != item.ID() || len(item.snapshot().shortcut) != 0 {
+		t.Fatal("clearing shortcut must update both the stored state and the platform snapshot")
+	}
+
+	item.setUpdater(nil)
+	item.SetShortcut("Shift", "F1")
+	snapshot = item.snapshot()
+	snapshot.shortcut[0] = "Alt"
+	if got := item.snapshot().shortcut; len(got) != 2 || got[0] != "Shift" || got[1] != "F1" {
+		t.Fatalf("stored shortcut = %v, want independent copy [Shift F1]", got)
+	}
+}

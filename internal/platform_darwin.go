@@ -590,9 +590,9 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, counter *int) darwin.
 			setTagSel := darwin.RegisterSelector("setTag:")
 			nsItem.SendInt(setTagSel, int64(idx))
 
-			// Set checked state for checkbox items.
+			// Set checked state for checkbox and radio items.
 			// NSControlStateValueOn = 1, NSControlStateValueOff = 0
-			if snapshot.itemType == MenuItemCheckbox && snapshot.checked {
+			if (snapshot.itemType == MenuItemCheckbox || snapshot.itemType == MenuItemRadio) && snapshot.checked {
 				nsItem.SendInt(darwinSels.setState, 1)
 			}
 
@@ -684,7 +684,7 @@ func (t *darwinTray) applyItemUpdate(item menuItemSnapshot) {
 		nsItem.SendPtr(darwinSels.setTitle, nsTitle.Ptr())
 	}
 
-	if item.itemType == MenuItemCheckbox {
+	if item.itemType == MenuItemCheckbox || item.itemType == MenuItemRadio {
 		state := int64(0)
 		if item.checked {
 			state = 1
