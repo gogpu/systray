@@ -862,9 +862,7 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 			// Register Go callback and map item ID to NSMenuItem handle for
 			// UpdateItem lookup. itemWithTag: only searches the root menu, so
 			// items inside submenus must be resolved via this map.
-			if item.OnClick != nil {
-				build.actions[snapshot.id] = item.OnClick
-			}
+			build.actions[snapshot.id] = item.InvokeClick
 			build.items[snapshot.id] = nsItem
 
 			nsMenu.SendPtr(darwinSels.addItem, nsItem.Ptr())

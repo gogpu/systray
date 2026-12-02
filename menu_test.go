@@ -307,3 +307,20 @@ func TestMenuItem_SetIcon_Public(t *testing.T) {
 		t.Errorf("icon length = %d, want 2", len(item.impl.Icon))
 	}
 }
+
+func TestMenuItem_SetOnClick_Public(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	item := NewMenu().Add("Refresh", nil)
+	item.SetOnClick(func() { calls++ })
+	item.impl.InvokeClick()
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	item.SetOnClick(nil)
+	item.impl.InvokeClick()
+	if calls != 1 {
+		t.Fatalf("calls after clearing = %d, want 1", calls)
+	}
+}

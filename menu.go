@@ -50,6 +50,11 @@ func (item *MenuItem) SetIcon(png []byte) {
 	item.impl.SetIcon(png)
 }
 
+// SetOnClick replaces the item's click handler in place without rebuilding the menu.
+func (item *MenuItem) SetOnClick(fn func()) {
+	item.impl.SetOnClick(fn)
+}
+
 // Menu represents a context menu for a system tray icon.
 type Menu struct {
 	impl *internal.Menu
