@@ -13,6 +13,7 @@ const (
 	MenuItemCheckbox
 	MenuItemSeparator
 	MenuItemSubmenu
+	MenuItemRadio
 )
 
 var nextMenuItemID atomic.Uint32
@@ -25,6 +26,7 @@ func newMenuItemID() uint32 {
 type MenuItem struct {
 	Label    string
 	Icon     []byte
+	Shortcut []string
 	Type     MenuItemType
 	Checked  bool
 	Disabled bool
@@ -38,11 +40,12 @@ type MenuItem struct {
 
 // menuItemSnapshot is an immutable copy of the fields that may be changed by
 // the dynamic MenuItem setters. Platform code uses snapshots so it never reads
-// those fields concurrently with a setter. Icon owns its backing bytes.
+// those fields concurrently with a setter. Icon and shortcut own their backing slices.
 type menuItemSnapshot struct {
 	id       uint32
 	label    string
 	icon     []byte
+	shortcut []string
 	itemType MenuItemType
 	checked  bool
 	disabled bool
@@ -56,6 +59,7 @@ func (item *MenuItem) snapshotLocked() menuItemSnapshot {
 		id:       item.id,
 		label:    item.Label,
 		icon:     append([]byte(nil), item.Icon...),
+		shortcut: append([]string(nil), item.Shortcut...),
 		itemType: item.Type,
 		checked:  item.Checked,
 		disabled: item.Disabled,
@@ -136,6 +140,18 @@ func (item *MenuItem) SetIcon(png []byte) {
 	}
 }
 
+// SetShortcut stores key names (e.g., X11 keysyms for Linux DBusMenu) and
+// dispatches the update to the native platform. Passing no keys clears it.
+func (item *MenuItem) SetShortcut(keys ...string) {
+	item.mu.Lock()
+	item.Shortcut = append([]string(nil), keys...)
+	u, snapshot := item.updateLocked()
+	item.mu.Unlock()
+	if u != nil {
+		_ = u.updateItem(snapshot)
+	}
+}
+
 // setUpdater wires a platform dispatch for live updates. Called by SetMenu.
 func (item *MenuItem) setUpdater(u menuItemSnapshotUpdater) {
 	item.mu.Lock()
@@ -177,10 +193,20 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 
 // AddCheckbox appends a checkbox menu item and returns it for dynamic updates.
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
+	return m.addToggle(label, checked, onClick, MenuItemCheckbox)
+}
+
+// AddRadio appends a radio menu item and returns it for dynamic updates.
+// The caller manages mutual exclusion between radio items.
+func (m *Menu) AddRadio(label string, checked bool, onClick func()) *MenuItem {
+	return m.addToggle(label, checked, onClick, MenuItemRadio)
+}
+
+func (m *Menu) addToggle(label string, checked bool, onClick func(), itemType MenuItemType) *MenuItem {
 	item := &MenuItem{
 		id:      newMenuItemID(),
 		Label:   label,
-		Type:    MenuItemCheckbox,
+		Type:    itemType,
 		Checked: checked,
 		OnClick: onClick,
 	}

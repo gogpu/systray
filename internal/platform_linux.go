@@ -441,7 +441,7 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 	} else {
 		props["enabled"] = dbus.MakeVariant(true)
 	}
-	if item.itemType == MenuItemCheckbox {
+	if item.itemType == MenuItemCheckbox || item.itemType == MenuItemRadio {
 		if item.checked {
 			props["toggle-state"] = dbus.MakeVariant(int32(1))
 		} else {
@@ -451,9 +451,15 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 	if len(item.icon) > 0 {
 		props["icon-data"] = dbus.MakeVariant(item.icon)
 	}
+	if len(item.shortcut) > 0 {
+		props["shortcut"] = dbus.MakeVariant([][]string{item.shortcut})
+	}
 
 	updated := []menuItemProps{{ID: dbusID, Props: props}}
 	removed := []menuItemRemovedProps{}
+	if len(item.shortcut) == 0 {
+		removed = append(removed, menuItemRemovedProps{ID: dbusID, Props: []string{"shortcut"}})
+	}
 
 	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
 }
@@ -742,9 +748,13 @@ func (m *dbusMenuService) itemProperties(item menuItemSnapshot) map[string]dbus.
 	case MenuItemSeparator:
 		props["type"] = dbus.MakeVariant("separator")
 
-	case MenuItemCheckbox:
+	case MenuItemCheckbox, MenuItemRadio:
 		props["label"] = dbus.MakeVariant(item.label)
-		props["toggle-type"] = dbus.MakeVariant("checkmark")
+		toggleType := "checkmark"
+		if item.itemType == MenuItemRadio {
+			toggleType = "radio"
+		}
+		props["toggle-type"] = dbus.MakeVariant(toggleType)
 		if item.checked {
 			props["toggle-state"] = dbus.MakeVariant(int32(1))
 		} else {
@@ -766,9 +776,13 @@ func (m *dbusMenuService) itemProperties(item menuItemSnapshot) map[string]dbus.
 		if item.disabled {
 			props["enabled"] = dbus.MakeVariant(false)
 		}
-		if len(item.icon) > 0 {
-			props["icon-data"] = dbus.MakeVariant(item.icon)
-		}
+	}
+
+	if item.itemType != MenuItemSeparator && len(item.icon) > 0 {
+		props["icon-data"] = dbus.MakeVariant(item.icon)
+	}
+	if item.itemType != MenuItemSeparator && len(item.shortcut) > 0 {
+		props["shortcut"] = dbus.MakeVariant([][]string{item.shortcut})
 	}
 
 	return props
