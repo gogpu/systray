@@ -591,3 +591,43 @@ func (u *mockUpdater) UpdateItem(item *MenuItem) error {
 	}
 	return nil
 }
+
+func TestMenuItemSetOnClickAndInvokeClick(t *testing.T) {
+	t.Parallel()
+
+	calls := make([]string, 0, 2)
+	item := NewMenu().Add("Action", nil)
+	// Invoking with a nil handler is a safe no-op.
+	item.InvokeClick()
+
+	item.SetOnClick(func() { calls = append(calls, "first") })
+	item.InvokeClick()
+
+	item.SetOnClick(func() { calls = append(calls, "second") })
+	item.InvokeClick()
+
+	item.SetOnClick(nil)
+	item.InvokeClick()
+
+	if len(calls) != 2 || calls[0] != "first" || calls[1] != "second" {
+		t.Fatalf("calls = %v, want [first second]", calls)
+	}
+}
+
+func TestMenuItemSetOnClickConcurrent(t *testing.T) {
+	t.Parallel()
+
+	item := NewMenu().Add("Action", func() {})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			item.SetOnClick(func() {})
+			item.SetOnClick(nil)
+		}
+	}()
+	for range 200 {
+		item.InvokeClick()
+	}
+	<-done
+}

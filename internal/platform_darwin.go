@@ -608,9 +608,8 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, counter *int) darwin.
 			// UpdateItem lookup. itemWithTag: only searches the root menu, so
 			// items inside submenus must be resolved via this map.
 			t.menuMu.Lock()
-			if item.OnClick != nil {
-				t.menuActions[idx] = item.OnClick
-			}
+			captured := item
+			t.menuActions[idx] = captured.InvokeClick
 			t.nsItems[snapshot.id] = nsItem
 			t.menuMu.Unlock()
 
