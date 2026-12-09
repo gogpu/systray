@@ -1,34 +1,96 @@
 package systray
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/gogpu/systray/internal"
 )
 
-var newPlatformTray = internal.NewPlatformTray
+const defaultTrayID = "systray"
+
+var (
+	newPlatformTray = internal.NewPlatformTray
+	executablePath  = os.Executable
+)
 
 // TrayID uniquely identifies a system tray icon. Zero is invalid.
 type TrayID uint32
 
+// Options configures a SystemTray created by New.
+// Passing nil to New uses the zero-value Options.
+type Options struct {
+	// ID sets a stable application or tray identifier before platform creation.
+	//
+	// On Linux, ID is exported as the constant StatusNotifierItem "Id" D-Bus
+	// property so desktop panels can remember icon visibility across restarts.
+	// On Windows, ID is hashed to derive a deterministic NOTIFYICONDATA.uID
+	// instead of a per-process sequential counter.
+	// On macOS, NSStatusBar has no equivalent identifier and ID is ignored.
+	//
+	// When ID is empty (or opts is nil), New derives a default from the current
+	// executable's base name without its file extension, falling back to
+	// "systray" if the executable path cannot be determined.
+	ID string
+}
+
 // SystemTray represents a system tray icon with context menu.
-// Create with New(). All setter methods return *SystemTray for chaining.
+// Create with New. All setter methods return *SystemTray for chaining.
 type SystemTray struct {
 	impl *internal.Tray
 }
 
-// New creates a new system tray icon.
-func New() *SystemTray {
-	t := &SystemTray{}
-	t.impl = &internal.Tray{
-		ID: internal.NewTrayID(),
+// New creates and initializes a new system tray icon.
+// Pass nil for default options.
+//
+// If platform initialization fails, New releases any partially allocated
+// resources and returns the error.
+func New(opts *Options) (*SystemTray, error) {
+	var cfg Options
+	if opts != nil {
+		cfg = *opts
+	}
+
+	t := &SystemTray{
+		impl: &internal.Tray{
+			ID: internal.NewTrayID(),
+		},
 	}
 	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick.
 	platform := newPlatformTray(&t.impl.Callbacks)
+	if setter, ok := platform.(interface{ SetExternalID(string) }); ok {
+		setter.SetExternalID(resolveTrayID(cfg.ID))
+	}
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
 		platform.Destroy()
-		return t
+		return nil, err
 	}
-	return t
+	return t, nil
+}
+
+func resolveTrayID(id string) string {
+	if id != "" {
+		return id
+	}
+	exe, err := executablePath()
+	if err != nil {
+		return defaultTrayID
+	}
+	return trayIDFromExecutable(exe)
+}
+
+func trayIDFromExecutable(exe string) string {
+	base := filepath.Base(exe)
+	if base == "." || base == string(filepath.Separator) {
+		return defaultTrayID
+	}
+	name := strings.TrimSuffix(base, filepath.Ext(base))
+	if name == "" {
+		return defaultTrayID
+	}
+	return name
 }
 
 // ID returns the unique identifier for this tray icon.

@@ -4,6 +4,7 @@ package internal
 
 import (
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"sync"
 	"syscall"
@@ -249,13 +250,14 @@ var taskbarCreatedMsg uint32
 
 // win32Tray implements PlatformTray using Shell_NotifyIconW.
 type win32Tray struct {
-	hwnd     uintptr // message-only window for tray callbacks
-	uid      uint32  // icon ID passed to Shell_NotifyIconW
-	hicon    uintptr // current HICON handle
-	visible  bool    // whether icon has been added to tray
-	iconData []byte  // stored PNG for explorer crash recovery (light mode icon)
-	iconDark []byte  // dark mode icon PNG for automatic theme switching
-	tooltip  string  // stored tooltip for explorer crash recovery
+	hwnd       uintptr // message-only window for tray callbacks
+	uid        uint32  // icon ID passed to Shell_NotifyIconW
+	externalID string  // optional stable ID used to derive uid
+	hicon      uintptr // current HICON handle
+	visible    bool    // whether icon has been added to tray
+	iconData   []byte  // stored PNG for explorer crash recovery (light mode icon)
+	iconDark   []byte  // dark mode icon PNG for automatic theme switching
+	tooltip    string  // stored tooltip for explorer crash recovery
 
 	callbacks *Callbacks
 
@@ -317,6 +319,21 @@ func destroyMenu(hmenu uintptr) {
 	}
 }
 
+// SetExternalID sets a stable identifier used by Create to derive the Win32
+// NOTIFYICONDATA.uID. Must be called before Create.
+func (t *win32Tray) SetExternalID(id string) {
+	t.externalID = id
+}
+
+// trayUIDFromID derives a deterministic non-zero Win32 tray uID from a stable
+// string identifier. Setting the high bit keeps hashed IDs disjoint from the
+// sequential NewTrayID() counter.
+func trayUIDFromID(id string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	return h.Sum32() | 0x80000000
+}
+
 // Create initializes the Win32 tray: registers the window class (once),
 // creates a message-only window, and registers the TaskbarCreated message.
 func (t *win32Tray) Create() error {
@@ -333,8 +350,13 @@ func (t *win32Tray) Create() error {
 	}
 	t.hwnd = hwnd
 
-	// Generate a unique icon ID from the atomic counter.
-	t.uid = uint32(NewTrayID())
+	// Derive a deterministic icon ID when an external ID is provided,
+	// otherwise fall back to the per-process atomic counter.
+	if t.externalID != "" {
+		t.uid = trayUIDFromID(t.externalID)
+	} else {
+		t.uid = uint32(NewTrayID())
+	}
 
 	// Allow the TaskbarCreated message through UIPI for elevated processes.
 	if taskbarCreatedMsg != 0 {

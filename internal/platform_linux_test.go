@@ -163,3 +163,22 @@ func TestLinuxDuplicateItemsGetUniqueIDs(t *testing.T) {
 		t.Fatalf("fired %v, want 3 dispatches", fired)
 	}
 }
+
+func TestLinuxTraySetExternalID(t *testing.T) {
+	tray := NewPlatformTray(nil).(*linuxTray)
+	tray.busName = "org.kde.StatusNotifierItem-123-1"
+
+	if got := tray.sniID(); got != tray.busName {
+		t.Fatalf("default sniID() = %q, want %q", got, tray.busName)
+	}
+
+	tray.SetExternalID("com.example.myapp")
+	if got := tray.sniID(); got != "com.example.myapp" {
+		t.Errorf("sniID() after SetExternalID = %q, want %q", got, "com.example.myapp")
+	}
+
+	tray.SetExternalID("")
+	if got := tray.sniID(); got != tray.busName {
+		t.Errorf("sniID() after clearing external ID = %q, want %q", got, tray.busName)
+	}
+}

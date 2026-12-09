@@ -18,7 +18,11 @@ import (
     "github.com/gogpu/systray"
 )
 
-tray := systray.New()
+tray, err := systray.New(nil)
+if err != nil {
+    fmt.Println("error:", err)
+    os.Exit(1)
+}
 
 menu := systray.NewMenu()
 hello := menu.Add("Hello", func() { fmt.Println("Hello!") })

@@ -59,12 +59,13 @@ type dbusTooltip struct {
 // with AppIndicator, XFCE, Cinnamon, MATE, etc.) and replaces the legacy
 // XEmbed system tray.
 type linuxTray struct {
-	conn      *dbus.Conn
-	props     *prop.Properties
-	menuProps *prop.Properties
-	busName   string
-	trayID    TrayID
-	callbacks *Callbacks
+	conn       *dbus.Conn
+	props      *prop.Properties
+	menuProps  *prop.Properties
+	busName    string
+	externalID string
+	trayID     TrayID
+	callbacks  *Callbacks
 
 	menu       *Menu
 	menuItems  map[int32]*MenuItem // stable dbus id -> item for Event dispatch
@@ -91,6 +92,19 @@ func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 		status:     sniStatusPassive,
 		quit:       make(chan struct{}),
 	}
+}
+
+// SetExternalID sets the StatusNotifierItem "Id" property exported by Create.
+// Must be called before Create; an empty ID falls back to the D-Bus bus name.
+func (t *linuxTray) SetExternalID(id string) {
+	t.externalID = id
+}
+
+func (t *linuxTray) sniID() string {
+	if t.externalID != "" {
+		return t.externalID
+	}
+	return t.busName
 }
 
 // Create connects to the session D-Bus, registers the SNI bus name, exports
@@ -126,7 +140,7 @@ func (t *linuxTray) Create() error {
 	sniProps, err := prop.Export(conn, sniPath, prop.Map{
 		sniInterface: {
 			"Category":      {Value: "ApplicationStatus", Writable: false, Emit: prop.EmitConst, Callback: nil},
-			"Id":            {Value: t.busName, Writable: false, Emit: prop.EmitConst, Callback: nil},
+			"Id":            {Value: t.sniID(), Writable: false, Emit: prop.EmitConst, Callback: nil},
 			"Title":         {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"Status":        {Value: sniStatusPassive, Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"IconName":      {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},

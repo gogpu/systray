@@ -954,3 +954,30 @@ func TestPopup_DeferredMenusFreedWhenNothingQueued(t *testing.T) {
 	}
 	destroyMenu(current)
 }
+
+func TestWin32TraySetExternalID(t *testing.T) {
+	tray := newTestWin32Tray()
+	tray.SetExternalID("com.example.myapp")
+	if tray.externalID != "com.example.myapp" {
+		t.Errorf("externalID = %q, want %q", tray.externalID, "com.example.myapp")
+	}
+}
+
+func TestTrayUIDFromID(t *testing.T) {
+	idA1 := trayUIDFromID("com.example.app-a")
+	idA2 := trayUIDFromID("com.example.app-a")
+	idB := trayUIDFromID("com.example.app-b")
+
+	if idA1 != idA2 {
+		t.Errorf("trayUIDFromID is not deterministic: %#x != %#x", idA1, idA2)
+	}
+	if idA1 == 0 {
+		t.Error("trayUIDFromID returned zero")
+	}
+	if idA1&0x80000000 == 0 {
+		t.Errorf("trayUIDFromID = %#x, expected high bit set to avoid NewTrayID range", idA1)
+	}
+	if idA1 == idB {
+		t.Errorf("distinct IDs produced same uID: %#x", idA1)
+	}
+}
