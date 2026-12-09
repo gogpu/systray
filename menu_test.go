@@ -360,3 +360,41 @@ func TestMenuItem_ConcurrentSetLabelSetOnClickIsChecked(t *testing.T) {
 		<-done
 	}
 }
+
+func TestMenuRadioPublicAPI(t *testing.T) {
+	t.Parallel()
+
+	menu := NewMenu()
+	var clicked string
+	var checkedInCallback bool
+
+	light := menu.AddRadio("theme", "Light", func() { clicked = "light" })
+	menu.AddSeparator()
+	dark := menu.AddRadio("theme", "Dark", nil)
+	dark.impl.OnClick = func() {
+		checkedInCallback = dark.IsChecked() && !light.IsChecked()
+		clicked = "dark"
+	}
+	compact := menu.AddRadio("density", "Compact", nil)
+
+	if light.impl.Type != MenuItemRadio || light.IsChecked() || dark.IsChecked() {
+		t.Fatalf("initial radio state = type:%d light:%v dark:%v", light.impl.Type, light.IsChecked(), dark.IsChecked())
+	}
+
+	light.SetChecked(true)
+	compact.SetChecked(true)
+	if !light.IsChecked() || dark.IsChecked() || !compact.IsChecked() {
+		t.Fatal("SetChecked(true) failed to manage explicit radio group state")
+	}
+
+	dark.InvokeClick()
+	if !checkedInCallback || clicked != "dark" || light.IsChecked() || !dark.IsChecked() || !compact.IsChecked() {
+		t.Fatalf("InvokeClick radio state: cb=%v clicked=%q light=%v dark=%v compact=%v",
+			checkedInCallback, clicked, light.IsChecked(), dark.IsChecked(), compact.IsChecked())
+	}
+
+	dark.SetChecked(false)
+	if dark.IsChecked() {
+		t.Fatal("SetChecked(false) did not uncheck radio item")
+	}
+}
