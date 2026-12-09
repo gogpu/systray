@@ -2,6 +2,8 @@ package internal
 
 import (
 	"bytes"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -617,17 +619,36 @@ func TestMenuItemSetOnClickAndInvokeClick(t *testing.T) {
 func TestMenuItemSetOnClickConcurrent(t *testing.T) {
 	t.Parallel()
 
-	item := NewMenu().Add("Action", func() {})
-	done := make(chan struct{})
+	item := NewMenu().AddCheckbox("Action", false, func() {})
+	var wg sync.WaitGroup
+	wg.Add(4)
+
 	go func() {
-		defer close(done)
+		defer wg.Done()
+		for i := range 200 {
+			item.SetLabel(fmt.Sprintf("Action %d", i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
 		for range 200 {
 			item.SetOnClick(func() {})
 			item.SetOnClick(nil)
 		}
 	}()
-	for range 200 {
-		item.InvokeClick()
-	}
-	<-done
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			item.SetChecked(i%2 == 0)
+			_ = item.IsChecked()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			item.InvokeClick()
+		}
+	}()
+
+	wg.Wait()
 }

@@ -50,9 +50,20 @@ func (item *MenuItem) SetIcon(png []byte) {
 	item.impl.SetIcon(png)
 }
 
-// SetOnClick replaces the item's click handler in place without rebuilding the menu.
+// SetOnClick replaces the item's click handler under the item's mutex without
+// rebuilding the menu. Safe for concurrent use from any goroutine. A click
+// already dispatched on the platform UI thread may still run the previous
+// handler. Callbacks run synchronously on the platform UI thread (Windows
+// message loop, macOS main thread, Linux D-Bus dispatch) and must not block it.
 func (item *MenuItem) SetOnClick(fn func()) {
 	item.impl.SetOnClick(fn)
+}
+
+// InvokeClick runs the item's click path synchronously on the caller's
+// goroutine. Safe for concurrent use from any goroutine; no-op when no click
+// handler is set.
+func (item *MenuItem) InvokeClick() {
+	item.impl.InvokeClick()
 }
 
 // Menu represents a context menu for a system tray icon.

@@ -13,6 +13,14 @@
 //   - macOS: NSStatusBar/NSStatusItem via go-webgpu/goffi ObjC runtime
 //   - Linux: StatusNotifierItem (SNI) via godbus/dbus D-Bus protocol
 //
+// Concurrency and callbacks:
+//
+// Every exported method on SystemTray, Menu, and MenuItem is safe for concurrent
+// use from any goroutine. Click and tray callbacks run synchronously on the
+// platform UI thread (Windows message loop, macOS main thread, Linux D-Bus
+// dispatch) and must not block it; offload long-running work to a separate
+// goroutine.
+//
 // Quick start:
 //
 //	tray := systray.New()
