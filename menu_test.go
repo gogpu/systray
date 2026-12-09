@@ -314,13 +314,49 @@ func TestMenuItem_SetOnClick_Public(t *testing.T) {
 	calls := 0
 	item := NewMenu().Add("Refresh", nil)
 	item.SetOnClick(func() { calls++ })
-	item.impl.InvokeClick()
+	item.InvokeClick()
 	if calls != 1 {
 		t.Fatalf("calls = %d, want 1", calls)
 	}
 	item.SetOnClick(nil)
-	item.impl.InvokeClick()
+	item.InvokeClick()
 	if calls != 1 {
 		t.Fatalf("calls after clearing = %d, want 1", calls)
+	}
+}
+
+func TestMenuItem_ConcurrentSetLabelSetOnClickIsChecked(t *testing.T) {
+	t.Parallel()
+
+	item := NewMenu().AddCheckbox("Toggle", false, func() {})
+	done := make(chan struct{}, 3)
+
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for range 200 {
+			item.SetLabel("A")
+			item.SetLabel("B")
+		}
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for range 200 {
+			item.SetOnClick(func() {})
+			item.SetOnClick(nil)
+		}
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for i := range 200 {
+			item.SetChecked(i%2 == 0)
+			_ = item.IsChecked()
+		}
+	}()
+
+	for range 200 {
+		item.InvokeClick()
+	}
+	for range 3 {
+		<-done
 	}
 }
