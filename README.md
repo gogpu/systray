@@ -67,7 +67,11 @@ import (
 )
 
 func main() {
-    tray := systray.New()
+    tray, err := systray.New(nil)
+    if err != nil {
+        fmt.Println("error:", err)
+        os.Exit(1)
+    }
 
     // Build context menu
     menu := systray.NewMenu()
@@ -103,7 +107,7 @@ func main() {
 
 ```go
 // Create and lifecycle
-tray := systray.New()              // Create a new system tray icon
+tray, err := systray.New(nil)      // Create a new system tray icon (pass &systray.Options{...} to configure)
 tray.Show()                        // Show tray icon
 tray.Hide()                        // Hide tray icon (without removing)
 tray.Run()                         // Block and pump the platform message loop
@@ -168,8 +172,18 @@ if sub.IsDisabled() { ... }
 
 ```go
 // Each tray is independent with its own icon, menu, and handlers
-mainTray := systray.New().SetIcon(appIcon).SetMenu(mainMenu).Show()
-statusTray := systray.New().SetIcon(statusIcon).SetTooltip("Status: OK").Show()
+mainTray, err := systray.New(&systray.Options{ID: "my-app-main"})
+if err != nil {
+    return err
+}
+mainTray.SetIcon(appIcon).SetMenu(mainMenu).Show()
+
+statusTray, err := systray.New(&systray.Options{ID: "my-app-status"})
+if err != nil {
+    mainTray.Remove()
+    return err
+}
+statusTray.SetIcon(statusIcon).SetTooltip("Status: OK").Show()
 ```
 
 ## Dark Mode
@@ -219,7 +233,7 @@ For macOS, use `SetTemplateIcon()` with a **monochrome** PNG (only alpha channel
 ## Architecture
 
 ```
-systray.New()  ->  SystemTray (public API)
+systray.New(opts)  ->  SystemTray (public API)
                        |
                   PlatformTray (internal interface)
                        |
@@ -242,7 +256,10 @@ import (
 )
 
 // Create tray icon alongside your gogpu app
-tray := systray.New()
+tray, err := systray.New(nil)
+if err != nil {
+    return err
+}
 tray.SetIcon(icon).SetMenu(menu).Show()
 
 // Show/hide window on tray click

@@ -23,7 +23,10 @@
 //
 // Quick start:
 //
-//	tray := systray.New()
+//	tray, err := systray.New(nil)
+//	if err != nil {
+//		log.Fatal(err)
+//	}
 //	tray.SetIcon(iconPNG).SetTooltip("My App").SetMenu(menu).Show()
 //
 // Part of the GoGPU ecosystem: https://github.com/gogpu

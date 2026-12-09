@@ -20,7 +20,11 @@ import (
 func main() {
 	icon := generateBellIcon(22)
 
-	tray := systray.New()
+	tray, err := systray.New(nil)
+	if err != nil {
+		fmt.Println("New error:", err)
+		os.Exit(1)
+	}
 
 	menu := systray.NewMenu()
 	menu.Add("Info Notification", func() {
