@@ -12,6 +12,7 @@ const (
 	MenuItemCheckbox  = internal.MenuItemCheckbox
 	MenuItemSeparator = internal.MenuItemSeparator
 	MenuItemSubmenu   = internal.MenuItemSubmenu
+	MenuItemRadio     = internal.MenuItemRadio
 )
 
 // MenuItem represents a single item in a context menu.
@@ -35,7 +36,8 @@ func (item *MenuItem) SetLabel(label string) {
 	item.impl.SetLabel(label)
 }
 
-// SetChecked changes the checked state.
+// SetChecked changes the checked state. For radio items, passing true also
+// unchecks all other radio items sharing the same group key in the menu.
 func (item *MenuItem) SetChecked(checked bool) {
 	item.impl.SetChecked(checked)
 }
@@ -60,8 +62,9 @@ func (item *MenuItem) SetOnClick(fn func()) {
 }
 
 // InvokeClick runs the item's click path synchronously on the caller's
-// goroutine. Safe for concurrent use from any goroutine; no-op when no click
-// handler is set.
+// goroutine. For radio items, it checks the item and unchecks all other items
+// in the same group before invoking the click callback. Safe for concurrent
+// use from any goroutine; no-op when no click handler is set.
 func (item *MenuItem) InvokeClick() {
 	item.impl.InvokeClick()
 }
@@ -85,6 +88,16 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 // AddCheckbox appends a checkbox menu item and returns it for dynamic updates.
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
 	item := m.impl.AddCheckbox(label, checked, onClick)
+	return &MenuItem{impl: item}
+}
+
+// AddRadio appends an unchecked radio menu item belonging to the explicit group
+// key and returns it for dynamic updates. Clicking the item, calling
+// InvokeClick, or calling SetChecked(true) checks this item and unchecks all
+// other radio items sharing the same group key in this menu, then invokes
+// onClick on the click path.
+func (m *Menu) AddRadio(group, label string, onClick func()) *MenuItem {
+	item := m.impl.AddRadio(group, label, onClick)
 	return &MenuItem{impl: item}
 }
 

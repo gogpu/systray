@@ -13,6 +13,7 @@ const (
 	MenuItemCheckbox
 	MenuItemSeparator
 	MenuItemSubmenu
+	MenuItemRadio
 )
 
 var nextMenuItemID atomic.Uint32
@@ -25,6 +26,7 @@ func newMenuItemID() uint32 {
 type MenuItem struct {
 	Label    string
 	Icon     []byte
+	Group    string
 	Type     MenuItemType
 	Checked  bool
 	Disabled bool
@@ -32,6 +34,7 @@ type MenuItem struct {
 	OnClick  func()
 
 	id      uint32                  // unique ID, assigned at creation
+	menu    *Menu                   // owning menu for radio group coordination
 	mu      sync.Mutex              // protects mutable fields
 	updater menuItemSnapshotUpdater // platform dispatch for live updates (nil until SetMenu)
 }
@@ -104,13 +107,55 @@ func (item *MenuItem) SetLabel(label string) {
 }
 
 // SetChecked changes the checked state and dispatches the update to the native platform.
+// For radio items, passing true also unchecks all other radio items sharing the
+// same group key in the owning menu.
 func (item *MenuItem) SetChecked(checked bool) {
+	if item.Type == MenuItemRadio && checked && item.menu != nil {
+		item.selectRadio()
+		return
+	}
 	item.mu.Lock()
 	item.Checked = checked
 	u, snapshot := item.updateLocked()
 	item.mu.Unlock()
 	if u != nil {
 		_ = u.updateItem(snapshot)
+	}
+}
+
+func (item *MenuItem) selectRadio() {
+	type pendingUpdate struct {
+		updater  menuItemSnapshotUpdater
+		snapshot menuItemSnapshot
+	}
+	var updates []pendingUpdate
+
+	// Always acquire menu.mu before any item.mu to prevent AB-BA deadlocks
+	// when two radio items in the same group are selected concurrently.
+	item.menu.mu.Lock()
+	for _, sibling := range item.menu.Items {
+		if sibling == item || sibling.Type != MenuItemRadio || sibling.Group != item.Group {
+			continue
+		}
+		sibling.mu.Lock()
+		if sibling.Checked {
+			sibling.Checked = false
+			if u, snap := sibling.updateLocked(); u != nil {
+				updates = append(updates, pendingUpdate{updater: u, snapshot: snap})
+			}
+		}
+		sibling.mu.Unlock()
+	}
+	item.mu.Lock()
+	item.Checked = true
+	if u, snap := item.updateLocked(); u != nil {
+		updates = append(updates, pendingUpdate{updater: u, snapshot: snap})
+	}
+	item.mu.Unlock()
+	item.menu.mu.Unlock()
+
+	for _, u := range updates {
+		_ = u.updater.updateItem(u.snapshot)
 	}
 }
 
@@ -148,9 +193,13 @@ func (item *MenuItem) SetOnClick(fn func()) {
 }
 
 // InvokeClick runs the item's click path synchronously on the caller's
-// goroutine. Safe for concurrent use from any goroutine; no-op if no click
-// handler is set.
+// goroutine. For radio items, it checks the item and unchecks all other items
+// in the same group before invoking OnClick. Safe for concurrent use from any
+// goroutine; no-op if no click handler is set.
 func (item *MenuItem) InvokeClick() {
+	if item.Type == MenuItemRadio {
+		item.SetChecked(true)
+	}
 	item.mu.Lock()
 	fn := item.OnClick
 	item.mu.Unlock()
@@ -179,6 +228,8 @@ func (item *MenuItem) SetUpdater(u MenuItemUpdater) {
 // Menu represents a context menu with a list of items.
 type Menu struct {
 	Items []*MenuItem
+
+	mu sync.Mutex // serializes Add methods and radio group selection
 }
 
 // NewMenu creates an empty menu.
@@ -194,7 +245,9 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 		Type:    MenuItemNormal,
 		OnClick: onClick,
 	}
+	m.mu.Lock()
 	m.Items = append(m.Items, item)
+	m.mu.Unlock()
 	return item
 }
 
@@ -207,7 +260,28 @@ func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem
 		Checked: checked,
 		OnClick: onClick,
 	}
+	m.mu.Lock()
 	m.Items = append(m.Items, item)
+	m.mu.Unlock()
+	return item
+}
+
+// AddRadio appends an unchecked radio menu item belonging to the explicit group
+// key and returns it for dynamic updates. Selecting the item via click,
+// InvokeClick, or SetChecked(true) unchecks all other radio items sharing the
+// same group key in this menu.
+func (m *Menu) AddRadio(group, label string, onClick func()) *MenuItem {
+	item := &MenuItem{
+		id:      newMenuItemID(),
+		Label:   label,
+		Group:   group,
+		Type:    MenuItemRadio,
+		OnClick: onClick,
+		menu:    m,
+	}
+	m.mu.Lock()
+	m.Items = append(m.Items, item)
+	m.mu.Unlock()
 	return item
 }
 
@@ -217,7 +291,9 @@ func (m *Menu) AddSeparator() *MenuItem {
 		id:   newMenuItemID(),
 		Type: MenuItemSeparator,
 	}
+	m.mu.Lock()
 	m.Items = append(m.Items, item)
+	m.mu.Unlock()
 	return item
 }
 
@@ -229,7 +305,9 @@ func (m *Menu) AddSubmenu(label string, submenu *Menu) *MenuItem {
 		Type:    MenuItemSubmenu,
 		Submenu: submenu,
 	}
+	m.mu.Lock()
 	m.Items = append(m.Items, item)
+	m.mu.Unlock()
 	return item
 }
 
@@ -242,7 +320,9 @@ func (m *Menu) AddWithIcon(label string, icon []byte, onClick func()) *MenuItem 
 		Type:    MenuItemNormal,
 		OnClick: onClick,
 	}
+	m.mu.Lock()
 	m.Items = append(m.Items, item)
+	m.mu.Unlock()
 	return item
 }
 
