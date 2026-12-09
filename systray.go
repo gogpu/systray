@@ -4,6 +4,8 @@ import (
 	"github.com/gogpu/systray/internal"
 )
 
+var newPlatformTray = internal.NewPlatformTray
+
 // TrayID uniquely identifies a system tray icon. Zero is invalid.
 type TrayID uint32
 
@@ -20,7 +22,7 @@ func New() *SystemTray {
 		ID: internal.NewTrayID(),
 	}
 	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick.
-	platform := internal.NewPlatformTray(&t.impl.Callbacks)
+	platform := newPlatformTray(&t.impl.Callbacks)
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
 		platform.Destroy()

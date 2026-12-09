@@ -1,6 +1,7 @@
 package systray
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/gogpu/systray/internal"
@@ -23,6 +24,7 @@ func newTestTray(t *testing.T) (*SystemTray, *testPlatform) {
 // testPlatform implements internal.PlatformTray and internal.MenuItemUpdater for testing.
 type testPlatform struct {
 	created         bool
+	createErr       error
 	icon            []byte
 	tooltip         string
 	menu            *internal.Menu
@@ -33,7 +35,7 @@ type testPlatform struct {
 	lastUpdatedItem *internal.MenuItem
 }
 
-func (m *testPlatform) Create() error                     { m.created = true; return nil }
+func (m *testPlatform) Create() error                     { m.created = true; return m.createErr }
 func (m *testPlatform) SetIcon(png []byte) error          { m.icon = png; return nil }
 func (m *testPlatform) SetTooltip(text string) error      { m.tooltip = text; return nil }
 func (m *testPlatform) SetMenu(menu *internal.Menu) error { m.menu = menu; return nil }
@@ -528,5 +530,48 @@ func TestMenuItem_ID_Unique(t *testing.T) {
 
 	if item1.impl.ID() == item2.impl.ID() {
 		t.Error("menu items should have unique IDs")
+	}
+}
+
+func stubNewPlatformTray(t *testing.T, mock *testPlatform) {
+	t.Helper()
+	orig := newPlatformTray
+	newPlatformTray = func(*internal.Callbacks) internal.PlatformTray {
+		return mock
+	}
+	t.Cleanup(func() {
+		newPlatformTray = orig
+	})
+}
+
+func TestNew_Success(t *testing.T) {
+	mock := &testPlatform{}
+	stubNewPlatformTray(t, mock)
+
+	tray := New()
+	if tray == nil || tray.ID() == 0 {
+		t.Fatal("New() returned invalid tray")
+	}
+	if !mock.created {
+		t.Error("platform.Create was not called")
+	}
+	if mock.destroyed {
+		t.Error("platform.Destroy should not be called when Create succeeds")
+	}
+}
+
+func TestNew_CreateFailureDestroysPlatform(t *testing.T) {
+	mock := &testPlatform{createErr: errors.New("create failed")}
+	stubNewPlatformTray(t, mock)
+
+	tray := New()
+	if tray == nil {
+		t.Fatal("New() returned nil tray")
+	}
+	if !mock.created {
+		t.Error("platform.Create was not called")
+	}
+	if !mock.destroyed {
+		t.Error("platform.Destroy should be called when Create fails")
 	}
 }
