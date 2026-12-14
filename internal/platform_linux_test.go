@@ -269,3 +269,42 @@ func TestAboutToShowReportsStaleLayout(t *testing.T) {
 		t.Errorf("AboutToShowGroup idErrors = %v, want [%d]", idErrors, plainID)
 	}
 }
+
+func TestNotifyArgsCarryAppIcon(t *testing.T) {
+	t.Parallel()
+
+	tray := newTestLinuxTray()
+
+	args := tray.notifyArgs("Title", "Body")
+	if got := args[0]; got != "" {
+		t.Errorf("default app_name = %v, want empty", got)
+	}
+	if got := args[2]; got != "" {
+		t.Errorf("default app_icon = %v, want empty", got)
+	}
+
+	tray.SetAppName("My App")
+	tray.SetAppIcon("com.example.app")
+
+	args = tray.notifyArgs("Title", "Body")
+	if got := args[0]; got != "My App" {
+		t.Errorf("app_name = %v, want %q", got, "My App")
+	}
+	if got := args[2]; got != "com.example.app" {
+		t.Errorf("app_icon = %v, want %q", got, "com.example.app")
+	}
+	if got := args[3]; got != "Title" {
+		t.Errorf("summary = %v, want Title", got)
+	}
+	if got := args[4]; got != "Body" {
+		t.Errorf("body = %v, want Body", got)
+	}
+	if got := args[7]; got != int32(-1) {
+		t.Errorf("expire_timeout = %v, want -1", got)
+	}
+
+	tray.SetAppIcon("/usr/share/icons/app.png")
+	if got := tray.notifyArgs("T", "M")[2]; got != "/usr/share/icons/app.png" {
+		t.Errorf("app_icon path = %v, want the file path", got)
+	}
+}

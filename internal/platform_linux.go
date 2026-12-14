@@ -78,6 +78,7 @@ type linuxTray struct {
 	iconPixmap []dbusPixmap // cached ARGB pixmap
 	tooltip    string
 	appName    string // app_name for D-Bus Notify (default: empty)
+	appIcon    string // app_icon for D-Bus Notify (default: empty — no icon)
 	status     string // "Active" or "Passive"
 
 	mu   sync.RWMutex
@@ -569,6 +570,27 @@ func (t *linuxTray) SetAppName(name string) {
 	t.appName = name
 }
 
+// SetAppIcon sets the icon shown in D-Bus Notify calls: an icon theme name or
+// a file path, passed to the notification server as app_icon. Empty means no
+// icon.
+func (t *linuxTray) SetAppIcon(icon string) {
+	t.appIcon = icon
+}
+
+// notifyArgs builds the org.freedesktop.Notifications.Notify arguments.
+func (t *linuxTray) notifyArgs(title, message string) []interface{} {
+	return []interface{}{
+		t.appName,                 // app_name
+		uint32(0),                 // replaces_id
+		t.appIcon,                 // app_icon
+		title,                     // summary
+		message,                   // body
+		[]string{},                // actions
+		map[string]dbus.Variant{}, // hints
+		int32(-1),                 // expire_timeout (-1 = server default)
+	}
+}
+
 // ShowNotification displays a desktop notification via org.freedesktop.Notifications.
 func (t *linuxTray) ShowNotification(title, message string) error {
 	if t.conn == nil {
@@ -576,16 +598,7 @@ func (t *linuxTray) ShowNotification(title, message string) error {
 	}
 
 	obj := t.conn.Object(notifInterface, notifPath)
-	call := obj.Call(notifInterface+".Notify", 0,
-		t.appName,                 // app_name
-		uint32(0),                 // replaces_id
-		"",                        // app_icon (empty — no icon)
-		title,                     // summary
-		message,                   // body
-		[]string{},                // actions
-		map[string]dbus.Variant{}, // hints
-		int32(-1),                 // expire_timeout (-1 = server default)
-	)
+	call := obj.Call(notifInterface+".Notify", 0, t.notifyArgs(title, message)...)
 	if call.Err != nil {
 		return fmt.Errorf("notify: %w", call.Err)
 	}

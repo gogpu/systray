@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **`MenuItem.SetOnClick` and `MenuItem.InvokeClick`.** Replace an item's click handler at any time without rebuilding the menu; a click already dispatched may still run the previous handler. `InvokeClick` runs the click path synchronously on the caller's goroutine. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use, and callbacks run synchronously on the platform UI thread and must not block it. By @miantiao-me. ([#68](https://github.com/gogpu/systray/pull/68))
+- **`SetAppIcon()`** — sets the `app_icon` sent with Linux D-Bus notifications: an icon theme name or a file path. Previously hardcoded as an empty string (no icon). An empty value keeps today's behaviour. ([#38](https://github.com/gogpu/systray/issues/38))
 
 ### Changed
 

@@ -129,6 +129,8 @@ tray.OnRightClick(fn func())       // Right click handler
 
 // Notifications
 tray.ShowNotification(title, message string)  // OS-level notification
+tray.SetAppName(name string)       // Linux: app_name sent with notifications
+tray.SetAppIcon(icon string)       // Linux: icon theme name or file path (app_icon)
 
 // Position (Windows only; macOS/Linux return zeros)
 x, y, w, h := tray.Bounds()       // Tray icon screen position
@@ -217,6 +219,8 @@ tray.ShowNotification("Update Available", "Version 2.0 is ready to install.")
 | **Windows** | Balloon tip (`Shell_NotifyIconW` + `NIF_INFO`) | Appears near the tray icon |
 | **macOS** | `NSUserNotification` / Notification Center | Requires notification permission on macOS 13+ |
 | **Linux** | `org.freedesktop.Notifications` D-Bus | Works on GNOME, KDE, XFCE, and other FreeDesktop-compliant DEs |
+
+On Linux, `SetAppName()` and `SetAppIcon()` set the application name and the icon shown in notifications — the freedesktop `app_name` and `app_icon` parameters. The icon may be an icon theme name or a file path; both default to empty (no icon).
 
 ## Icon Guidelines
 
