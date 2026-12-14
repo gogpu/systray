@@ -298,6 +298,9 @@ type win32Tray struct {
 	hasPending     bool
 	pendingDestroy []uintptr // HMENUs freed once the in-flight popup returns
 	destroyed      bool      // the message window is gone; only free handles
+
+	// trackPopup overrides the native TrackPopupMenu call in tests.
+	trackPopup func(hmenu uintptr) uint32
 }
 
 // menuItemMap is the state of one built HMENU. A value is replaced as a whole
@@ -1275,6 +1278,32 @@ func (t *win32Tray) showContextMenu() {
 	t.popupHMenu = hmenu
 	t.menuMu.Unlock()
 
+	// Notify before displaying the popup so the hook can update existing menu
+	// items in place before the user sees them.
+	t.callbacks.InvokeMenuOpen()
+
+	var cmdID uint32
+	if t.trackPopup != nil {
+		cmdID = t.trackPopup(hmenu)
+	} else {
+		cmdID = t.trackPopupMenu(hmenu)
+	}
+
+	item := t.endPopup(cmdID, state)
+
+	// Notify after the popup closes and before the clicked item's action runs,
+	// matching AppKit's menuDidClose: -> action ordering on macOS.
+	t.callbacks.InvokeMenuClose()
+
+	// Dispatch outside the lock: the callback may call SetMenu/UpdateItem.
+	if item != nil {
+		item.InvokeClick()
+	}
+}
+
+// trackPopupMenu displays hmenu modally at the cursor position and returns the
+// selected command ID, or 0 if dismissed without a selection.
+func (t *win32Tray) trackPopupMenu(hmenu uintptr) uint32 {
 	// Get cursor position for menu placement.
 	var pt point
 	// GetCursorPos failure is non-fatal; menu appears at (0,0) as fallback.
@@ -1303,12 +1332,7 @@ func (t *win32Tray) showContextMenu() {
 	// Return value is non-fatal.
 	_, _, _ = procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
 
-	item := t.endPopup(uint32(ret), state)
-
-	// Dispatch outside the lock: the callback may call SetMenu/UpdateItem.
-	if item != nil {
-		item.InvokeClick()
-	}
+	return uint32(ret)
 }
 
 // endPopup closes the popup snapshot taken by showContextMenu and returns the

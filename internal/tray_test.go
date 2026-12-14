@@ -630,6 +630,16 @@ func TestTray_Callbacks_DefaultNil(t *testing.T) {
 	if tray.Callbacks.OnRightClick != nil {
 		t.Error("default OnRightClick should be nil")
 	}
+
+	// Nil receiver and unset hooks must be safe no-ops.
+	var nilCallbacks *Callbacks
+	nilCallbacks.SetOnMenuOpen(func() { t.Error("unexpected call on nil Callbacks") })
+	nilCallbacks.SetOnMenuClose(func() { t.Error("unexpected call on nil Callbacks") })
+	nilCallbacks.InvokeMenuOpen()
+	nilCallbacks.InvokeMenuClose()
+
+	tray.Callbacks.InvokeMenuOpen()
+	tray.Callbacks.InvokeMenuClose()
 }
 
 // --- SetDarkModeIcon with optional platform interface ---

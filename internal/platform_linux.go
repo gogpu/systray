@@ -81,8 +81,13 @@ type linuxTray struct {
 	appIcon    string // app_icon for D-Bus Notify (default: empty — no icon)
 	status     string // "Active" or "Passive"
 
-	mu   sync.RWMutex
-	quit chan struct{}
+	mu sync.RWMutex
+	// dispatchMu serializes D-Bus menu lifecycle hooks and item clicks across
+	// godbus handler goroutines. It is never held by setters/updaters and is
+	// never acquired while holding mu, keeping lock order strictly
+	// dispatchMu -> mu.
+	dispatchMu sync.Mutex
+	quit       chan struct{}
 }
 
 // NewPlatformTray creates a Linux system tray implementation via D-Bus SNI.
@@ -499,12 +504,8 @@ func (t *linuxTray) UpdateItem(item *MenuItem) error {
 }
 
 func (t *linuxTray) updateItem(item menuItemSnapshot) error {
-	if t.conn == nil {
-		return nil
-	}
-
 	updated, removed, ok := t.buildItemUpdate(item)
-	if !ok {
+	if !ok || t.conn == nil {
 		return nil
 	}
 
@@ -917,9 +918,46 @@ func (m *dbusMenuService) GetGroupProperties(ids []int32, propertyNames []string
 	return result, nil
 }
 
-// Event handles a menu item activation event from the DE.
+// hasMenu reports whether a non-empty menu is currently attached.
+func (t *linuxTray) hasMenu() bool {
+	t.mu.RLock()
+	has := t.menu != nil && len(t.menu.Items) > 0
+	t.mu.RUnlock()
+	return has
+}
+
+// notifyMenuOpen invokes OnMenuOpen serialized with menu close/click dispatch
+// when a menu is attached. Caller must not hold t.mu.
+func (t *linuxTray) notifyMenuOpen() {
+	if !t.hasMenu() {
+		return
+	}
+	t.dispatchMu.Lock()
+	defer t.dispatchMu.Unlock()
+	t.callbacks.InvokeMenuOpen()
+}
+
+// notifyMenuClose invokes OnMenuClose serialized with menu open/click dispatch
+// when a menu is attached. Caller must not hold t.mu.
+func (t *linuxTray) notifyMenuClose() {
+	if !t.hasMenu() {
+		return
+	}
+	t.dispatchMu.Lock()
+	defer t.dispatchMu.Unlock()
+	t.callbacks.InvokeMenuClose()
+}
+
+// Event handles menu item activation and root menu close events from the DE.
 func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
-	if eventID != "clicked" {
+	switch eventID {
+	case "closed":
+		if id == 0 {
+			m.tray.notifyMenuClose()
+		}
+		return nil
+	case "clicked":
+	default:
 		return nil
 	}
 
@@ -931,15 +969,22 @@ func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, tim
 		return nil
 	}
 
+	m.tray.dispatchMu.Lock()
+	defer m.tray.dispatchMu.Unlock()
 	item.InvokeClick()
 
 	return nil
 }
 
-// AboutToShow is called before a submenu is shown. Returns whether the
-// layout needs updating: true when the submenu's children were never served at
-// the current menu revision, so the host fetches GetLayout again.
+// AboutToShow is called before a menu or submenu is shown. For the root menu
+// (id == 0), it invokes OnMenuOpen outside tray.mu before returning so hooks
+// can update existing menu items in place prior to display. Returns whether
+// the layout needs updating: true when the children were never served at the
+// current menu revision, so the host fetches GetLayout again.
 func (m *dbusMenuService) AboutToShow(id int32) (bool, *dbus.Error) {
+	if id == 0 {
+		m.tray.notifyMenuOpen()
+	}
 	return m.tray.markLayoutStale(id), nil
 }
 
@@ -978,11 +1023,13 @@ func (m *dbusMenuService) EventGroup(events []menuEvent) ([]int32, *dbus.Error) 
 	return idErrors, nil
 }
 
-// AboutToShowGroup handles a batch of AboutToShow calls: it returns the ids
-// whose layout needs updating, and the ids that were not found.
+// AboutToShowGroup handles a batch of AboutToShow calls: it invokes OnMenuOpen
+// once if the root menu (id == 0) is present, and returns the ids whose layout
+// needs updating along with the ids that were not found.
 func (m *dbusMenuService) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error) {
 	updates := make([]int32, 0, len(ids))
 	idErrors := make([]int32, 0)
+	notifiedOpen := false
 	for _, id := range ids {
 		m.tray.mu.RLock()
 		item, ok := m.tray.menuItems[id]
@@ -990,6 +1037,10 @@ func (m *dbusMenuService) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus
 		if id != 0 && (!ok || item.Type != MenuItemSubmenu) {
 			idErrors = append(idErrors, id)
 			continue
+		}
+		if id == 0 && !notifiedOpen {
+			m.tray.notifyMenuOpen()
+			notifiedOpen = true
 		}
 		if m.tray.markLayoutStale(id) {
 			updates = append(updates, id)

@@ -726,6 +726,8 @@ func (t *darwinTray) menuWillOpen() {
 	if stuck != nil {
 		t.attachMenu(stuck)
 	}
+
+	t.callbacks.InvokeMenuOpen()
 }
 
 // menuDidClose publishes a rebuild that was queued while the menu was open.
@@ -758,6 +760,8 @@ func (t *darwinTray) menuDidClose(menu darwin.ID) {
 	if next != nil {
 		t.attachMenu(next)
 	}
+
+	t.callbacks.InvokeMenuClose()
 }
 
 // buildNSMenu recursively converts a Menu into an NSMenu, filling in the build
