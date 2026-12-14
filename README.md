@@ -52,7 +52,7 @@ All platform implementations use Pure Go FFI — no C compiler required.
 go get github.com/gogpu/systray
 ```
 
-**Requirements:** Go 1.25+
+**Requirements:** Go 1.27+
 
 ## Quick Start
 
