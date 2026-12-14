@@ -3,6 +3,8 @@ package systray
 import (
 	"errors"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gogpu/systray/internal"
@@ -608,6 +610,115 @@ func TestNew_ExplicitIDAppliedBeforeCreate(t *testing.T) {
 	mock.callbacks.OnClick()
 	if !updated {
 		t.Error("platform did not observe OnClick update through shared Callbacks pointer")
+	}
+
+	var opened, closed bool
+	tray.OnMenuOpen(func() { opened = true }).OnMenuClose(func() { closed = true })
+	mock.callbacks.InvokeMenuOpen()
+	mock.callbacks.InvokeMenuClose()
+	if !opened || !closed {
+		t.Errorf("platform menu lifecycle hooks via shared pointer: opened=%v closed=%v, want both true", opened, closed)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	// Default nil hooks are no-ops.
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+
+	var events []string
+	if got := tray.OnMenuOpen(func() { events = append(events, "open") }); got != tray {
+		t.Error("OnMenuOpen should return the same *SystemTray for chaining")
+	}
+	if got := tray.OnMenuClose(func() { events = append(events, "close") }); got != tray {
+		t.Error("OnMenuClose should return the same *SystemTray for chaining")
+	}
+
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if len(events) != 2 || events[0] != "open" || events[1] != "close" {
+		t.Fatalf("events = %v, want [open close]", events)
+	}
+
+	// Clearing with nil stops invocation.
+	tray.OnMenuOpen(nil).OnMenuClose(nil)
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if len(events) != 2 {
+		t.Fatalf("events after nil clear = %v, want no new calls", events)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose_ReplacesItselfWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	var calls int
+	tray.OnMenuOpen(func() {
+		calls++
+		tray.OnMenuOpen(func() { calls += 10 })
+	})
+	tray.OnMenuClose(func() {
+		calls += 100
+		tray.OnMenuClose(nil)
+	})
+
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	tray.impl.Callbacks.InvokeMenuClose()
+
+	if calls != 111 {
+		t.Errorf("calls = %d, want 111", calls)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	var openCalls, closeCalls atomic.Int64
+	var wg sync.WaitGroup
+
+	for g := 0; g < 4; g++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if i%3 == 0 {
+					tray.OnMenuOpen(nil)
+					tray.OnMenuClose(nil)
+				} else {
+					tray.OnMenuOpen(func() { openCalls.Add(1) })
+					tray.OnMenuClose(func() { closeCalls.Add(1) })
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				tray.impl.Callbacks.InvokeMenuOpen()
+				tray.impl.Callbacks.InvokeMenuClose()
+			}
+		}()
+	}
+
+	wg.Wait()
+	// Reaching here under -race without a data race is the primary assertion;
+	// also verify the final state accepts a fresh callback cleanly.
+	var finalOpen, finalClose atomic.Bool
+	tray.OnMenuOpen(func() { finalOpen.Store(true) })
+	tray.OnMenuClose(func() { finalClose.Store(true) })
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if !finalOpen.Load() || !finalClose.Load() {
+		t.Errorf("final hooks failed: open=%v close=%v", finalOpen.Load(), finalClose.Load())
 	}
 }
 

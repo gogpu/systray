@@ -57,7 +57,7 @@ func New(opts *Options) (*SystemTray, error) {
 			ID: internal.NewTrayID(),
 		},
 	}
-	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick.
+	// Pass pointer to impl.Callbacks so platform sees updates from fluent callback setters.
 	platform := newPlatformTray(&t.impl.Callbacks)
 	if setter, ok := platform.(interface{ SetExternalID(string) }); ok {
 		setter.SetExternalID(resolveTrayID(cfg.ID))
@@ -167,6 +167,58 @@ func (t *SystemTray) OnDoubleClick(fn func()) *SystemTray {
 // OnRightClick registers a right-click handler.
 func (t *SystemTray) OnRightClick(fn func()) *SystemTray {
 	t.impl.Callbacks.OnRightClick = fn
+	return t
+}
+
+// OnMenuOpen registers a callback invoked when the top-level context menu is
+// about to open. Pass nil to clear the handler. Submenus and trays with no
+// attached menu do not trigger this hook.
+//
+// Safe for concurrent use from any goroutine; an open event already being
+// dispatched on the platform UI thread may still invoke the previous handler.
+//
+// Execution contract:
+//   - Runs synchronously on the platform UI / event thread (Windows message
+//     loop, macOS main thread, Linux D-Bus service dispatch) and must not block
+//     it; offload long-running work to a separate goroutine. On Linux, menu
+//     lifecycle and click callbacks are serialized so they never overlap
+//     concurrently.
+//   - Platform timing: called before the menu is shown on all three platforms —
+//     just before TrackPopupMenu on Windows, from NSMenuDelegate menuWillOpen:
+//     on macOS, and from com.canonical.dbusmenu AboutToShow(0) (and
+//     AboutToShowGroup when 0 is present) on Linux.
+//   - Re-entrancy: hooks may update existing menu items in place via
+//     MenuItem.SetLabel, SetChecked, SetDisabled, SetIcon, and SetOnClick.
+//     Hooks must not call SetMenu, Remove, or Run.
+func (t *SystemTray) OnMenuOpen(fn func()) *SystemTray {
+	t.impl.Callbacks.SetOnMenuOpen(fn)
+	return t
+}
+
+// OnMenuClose registers a callback invoked when the top-level context menu
+// closes. Pass nil to clear the handler. Submenus and trays with no attached
+// menu do not trigger this hook.
+//
+// Safe for concurrent use from any goroutine; a close event already being
+// dispatched on the platform UI thread may still invoke the previous handler.
+//
+// Execution contract:
+//   - Runs synchronously on the platform UI / event thread (Windows message
+//     loop, macOS main thread, Linux D-Bus service dispatch) and must not block
+//     it; offload long-running work to a separate goroutine. On Linux, menu
+//     lifecycle and click callbacks are serialized so they never overlap
+//     concurrently.
+//   - Platform timing: called after the menu closes and before the selected
+//     item's click handler runs on Windows and macOS (matching AppKit's
+//     menuDidClose: -> action ordering). On Linux, it is driven by the
+//     com.canonical.dbusmenu root Event(0, "closed") (and EventGroup)
+//     notification from the desktop environment (some minimal panels may not
+//     emit it).
+//   - Re-entrancy: hooks may update existing menu items in place via
+//     MenuItem.SetLabel, SetChecked, SetDisabled, SetIcon, and SetOnClick.
+//     Hooks must not call SetMenu, Remove, or Run.
+func (t *SystemTray) OnMenuClose(fn func()) *SystemTray {
+	t.impl.Callbacks.SetOnMenuClose(fn)
 	return t
 }
 

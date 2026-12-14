@@ -1,5 +1,7 @@
 package internal
 
+import "sync"
+
 // PlatformTray is the per-platform system tray implementation.
 // Each platform (Win32, macOS, Linux) implements this interface.
 type PlatformTray interface {
@@ -38,4 +40,58 @@ type Callbacks struct {
 	OnClick       func()
 	OnDoubleClick func()
 	OnRightClick  func()
+
+	mu          sync.Mutex
+	onMenuOpen  func()
+	onMenuClose func()
+}
+
+// SetOnMenuOpen replaces the root menu open callback. Safe for concurrent use
+// from any goroutine. Pass nil to clear the callback.
+func (c *Callbacks) SetOnMenuOpen(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onMenuOpen = fn
+	c.mu.Unlock()
+}
+
+// SetOnMenuClose replaces the root menu close callback. Safe for concurrent use
+// from any goroutine. Pass nil to clear the callback.
+func (c *Callbacks) SetOnMenuClose(fn func()) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.onMenuClose = fn
+	c.mu.Unlock()
+}
+
+// InvokeMenuOpen runs the registered root menu open callback synchronously on
+// the caller's goroutine, if one is set. Safe for concurrent use and nil-safe.
+func (c *Callbacks) InvokeMenuOpen() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fn := c.onMenuOpen
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+// InvokeMenuClose runs the registered root menu close callback synchronously on
+// the caller's goroutine, if one is set. Safe for concurrent use and nil-safe.
+func (c *Callbacks) InvokeMenuClose() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	fn := c.onMenuClose
+	c.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }

@@ -3,6 +3,8 @@
 package internal
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/godbus/dbus/v5"
@@ -306,5 +308,184 @@ func TestNotifyArgsCarryAppIcon(t *testing.T) {
 	tray.SetAppIcon("/usr/share/icons/app.png")
 	if got := tray.notifyArgs("T", "M")[2]; got != "/usr/share/icons/app.png" {
 		t.Errorf("app_icon path = %v, want the file path", got)
+	}
+}
+
+func TestLinuxMenuOpenCloseEvents(t *testing.T) {
+	tray := newTestLinuxTray()
+	var callbacks Callbacks
+	tray.callbacks = &callbacks
+
+	var events []string
+	callbacks.SetOnMenuOpen(func() { events = append(events, "open") })
+	callbacks.SetOnMenuClose(func() { events = append(events, "close") })
+
+	svc := &dbusMenuService{tray: tray}
+
+	// No menu attached: root AboutToShow and Event(0, "closed") must not fire hooks.
+	if _, err := svc.AboutToShow(0); err != nil {
+		t.Fatalf("AboutToShow(0) without menu: %v", err)
+	}
+	if err := svc.Event(0, "closed", dbus.Variant{}, 0); err != nil {
+		t.Fatalf("Event(0, closed) without menu: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("hooks fired without menu: %v", events)
+	}
+
+	sub := NewMenu()
+	sub.Add("Child", nil)
+
+	menu := NewMenu()
+	status := menu.Add("Status: idle", nil)
+	radioA := menu.AddRadio("mode", "A", nil)
+	radioB := menu.AddRadio("mode", "B", nil)
+	radioA.SetChecked(true)
+	subContainer := menu.AddSubmenu("Sub", sub)
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu: %v", err)
+	}
+	setMenuSnapshotUpdater(menu, tray)
+	subID := tray.itemIDs[subContainer.ID()]
+	statusID := tray.itemIDs[status.ID()]
+
+	iconBytes := []byte{0x89, 0x50, 0x4E, 0x47}
+	callbacks.SetOnMenuOpen(func() {
+		// Mutating existing items (including radio selection and icon state)
+		// runs through updateItem -> buildItemUpdate (which acquires tray.mu)
+		// and must not deadlock when triggered from AboutToShow.
+		status.SetLabel("Status: open")
+		status.SetIcon(iconBytes)
+		radioB.SetChecked(true)
+		events = append(events, "open")
+	})
+
+	// Submenu AboutToShow / closed events (id != 0) must not trigger root menu hooks.
+	if _, err := svc.AboutToShow(subID); err != nil {
+		t.Fatalf("AboutToShow(submenu): %v", err)
+	}
+	if err := svc.Event(subID, "closed", dbus.Variant{}, 0); err != nil {
+		t.Fatalf("Event(submenu closed): %v", err)
+	}
+	// Post-open Event(0, "opened") is not used for OnMenuOpen.
+	if err := svc.Event(0, "opened", dbus.Variant{}, 0); err != nil {
+		t.Fatalf("Event(root opened): %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("non-root or Event(opened) triggered hooks: %v", events)
+	}
+
+	// Root AboutToShow(0) triggers OnMenuOpen before display; Event(0, "closed") triggers OnMenuClose.
+	if _, err := svc.AboutToShow(0); err != nil {
+		t.Fatalf("AboutToShow(root): %v", err)
+	}
+	if got := status.snapshot().label; got != "Status: open" {
+		t.Errorf("status label after OnMenuOpen = %q, want %q", got, "Status: open")
+	}
+	tray.mu.RLock()
+	hasIcon := tray.itemHasIcon[statusID]
+	tray.mu.RUnlock()
+	if !hasIcon {
+		t.Error("buildItemUpdate lock path was not exercised during OnMenuOpen")
+	}
+	if radioA.IsChecked() || !radioB.IsChecked() {
+		t.Errorf("radio selection after OnMenuOpen: A=%v B=%v, want false/true", radioA.IsChecked(), radioB.IsChecked())
+	}
+	if err := svc.Event(0, "closed", dbus.Variant{}, 0); err != nil {
+		t.Fatalf("Event(root closed): %v", err)
+	}
+
+	// AboutToShowGroup triggers OnMenuOpen once when 0 is present (even if repeated)
+	// and ignores submenu ids for the hook.
+	if _, idErrors, err := svc.AboutToShowGroup([]int32{subID, 0, 0}); err != nil {
+		t.Fatalf("AboutToShowGroup: %v", err)
+	} else if len(idErrors) != 0 {
+		t.Errorf("AboutToShowGroup idErrors = %v, want empty", idErrors)
+	}
+
+	// EventGroup forwards root closed and ignores submenu/opened events.
+	idErrors, err := svc.EventGroup([]menuEvent{
+		{ID: 0, EventID: "opened"},
+		{ID: subID, EventID: "closed"},
+		{ID: 0, EventID: "closed"},
+	})
+	if err != nil {
+		t.Fatalf("EventGroup: %v", err)
+	}
+	if len(idErrors) != 0 {
+		t.Errorf("EventGroup idErrors = %v, want empty", idErrors)
+	}
+
+	want := []string{"open", "close", "open", "close"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d] = %q, want %q (all: %v)", i, events[i], want[i], events)
+		}
+	}
+
+	// Nil callbacks must be safe no-ops.
+	tray.callbacks = nil
+	if _, err := svc.AboutToShow(0); err != nil {
+		t.Fatalf("AboutToShow(0, nil callbacks): %v", err)
+	}
+	if err := svc.Event(0, "closed", dbus.Variant{}, 0); err != nil {
+		t.Fatalf("Event(closed, nil callbacks): %v", err)
+	}
+}
+
+func TestLinuxMenuLifecycleDispatchSerialized(t *testing.T) {
+	tray := newTestLinuxTray()
+	var callbacks Callbacks
+	tray.callbacks = &callbacks
+
+	var active atomic.Int32
+	var overlap atomic.Bool
+	record := func() {
+		if active.Add(1) > 1 {
+			overlap.Store(true)
+		}
+		defer active.Add(-1)
+		// Perform a small non-trivial operation to widen any race window.
+		for i := 0; i < 64; i++ {
+			_ = tray.hasMenu()
+		}
+	}
+
+	menu := NewMenu()
+	item := menu.Add("Run", record)
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu: %v", err)
+	}
+	itemID := tray.itemIDs[item.ID()]
+
+	callbacks.SetOnMenuOpen(record)
+	callbacks.SetOnMenuClose(record)
+
+	svc := &dbusMenuService{tray: tray}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 6; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				switch (id + i) % 3 {
+				case 0:
+					_, _ = svc.AboutToShow(0)
+				case 1:
+					_ = svc.Event(0, "closed", dbus.Variant{}, 0)
+				default:
+					_ = svc.Event(itemID, "clicked", dbus.Variant{}, 0)
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+
+	if overlap.Load() {
+		t.Fatal("Linux menu lifecycle / click callbacks overlapped concurrently")
 	}
 }

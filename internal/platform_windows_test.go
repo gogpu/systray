@@ -981,3 +981,80 @@ func TestTrayUIDFromID(t *testing.T) {
 		t.Errorf("distinct IDs produced same uID: %#x", idA1)
 	}
 }
+
+func TestWin32ShowContextMenu_OpenCloseHooksAndOrdering(t *testing.T) {
+	var callbacks Callbacks
+	tray := NewPlatformTray(&callbacks).(*win32Tray)
+
+	var events []string
+	callbacks.SetOnMenuOpen(func() { events = append(events, "open") })
+	callbacks.SetOnMenuClose(func() { events = append(events, "close") })
+
+	// No menu attached: neither hook nor popup should run.
+	tray.trackPopup = func(uintptr) uint32 {
+		t.Fatal("trackPopup called when no menu is attached")
+		return 0
+	}
+	tray.showContextMenu()
+	if len(events) != 0 {
+		t.Fatalf("events without menu = %v, want empty", events)
+	}
+
+	menu := NewMenu()
+	action := menu.Add("Initial", func() { events = append(events, "click") })
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu: %v", err)
+	}
+	setMenuSnapshotUpdater(menu, tray)
+	defer func() {
+		tray.menuMu.Lock()
+		h := tray.hmenu
+		tray.menuMu.Unlock()
+		destroyMenu(h)
+	}()
+
+	callbacks.SetOnMenuOpen(func() {
+		// In-place item updates in OnMenuOpen must land on the HMENU before TrackPopupMenu.
+		action.SetLabel("Updated")
+		events = append(events, "open")
+	})
+
+	var labelAtPopup string
+	tray.trackPopup = func(hmenu uintptr) uint32 {
+		labelAtPopup, _ = getMenuItemInfo(t, hmenu, uintptr(action.ID()), false)
+		events = append(events, "popup")
+		return action.ID()
+	}
+
+	tray.showContextMenu()
+
+	if labelAtPopup != "Updated" {
+		t.Errorf("menu item label when popup opened = %q, want %q", labelAtPopup, "Updated")
+	}
+	want := []string{"open", "popup", "close", "click"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d] = %q, want %q (all: %v)", i, events[i], want[i], events)
+		}
+	}
+
+	// Dismissing without selection (commandID == 0) still fires open and close.
+	events = nil
+	tray.trackPopup = func(uintptr) uint32 {
+		events = append(events, "popup")
+		return 0
+	}
+	tray.showContextMenu()
+	wantDismiss := []string{"open", "popup", "close"}
+	if len(events) != len(wantDismiss) {
+		t.Fatalf("dismiss events = %v, want %v", events, wantDismiss)
+	}
+	for i := range wantDismiss {
+		if events[i] != wantDismiss[i] {
+			t.Fatalf("dismiss events[%d] = %q, want %q (all: %v)", i, events[i], wantDismiss[i], events)
+		}
+	}
+}
