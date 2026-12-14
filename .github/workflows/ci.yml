@@ -1,7 +1,7 @@
 name: CI
 
 # GitHub Flow: main is always releasable; work happens in short-lived branches via PRs.
-# Go: oldstable + stable (the two supported releases), plus the go.mod minimum for libraries.
+# Go: one supported release (1.27); for libraries the go.mod minimum test runs the same line.
 # The ruleset requires ONE check, the "Required checks" gate at the end: jobs and the matrix can
 # change without touching the ruleset. A new required job goes into the gate's `needs`.
 # Every action is pinned by commit SHA with a version comment; Dependabot moves the SHA and the
@@ -20,7 +20,7 @@ env:
   # systray ships as pure Go; -race needs cgo and overrides this on its own step.
   CGO_ENABLED: "0"
   # Never download a newer Go behind our back: the job must run the Go it asked for, or
-  # the minimum and oldstable tests prove nothing.
+  # the minimum tests prove nothing.
   GOTOOLCHAIN: local
 
 jobs:
@@ -56,7 +56,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-        go-version: [oldstable, stable]
+        go-version: ['1.27']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -81,15 +81,14 @@ jobs:
           CGO_ENABLED: "1"
         run: go test -race -count=1 ./...
       - name: Upload coverage
-        if: matrix.os == 'ubuntu-latest' && matrix.go-version == 'stable'
+        if: matrix.os == 'ubuntu-latest' && matrix.go-version == '1.27'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         continue-on-error: true
         with:
           use_oidc: true
           files: ./coverage.txt
 
-  # Libraries: the go.mod `go` line is a promise to every importer, and this machine never
-  # tests it (it builds with GOTOOLCHAIN >= go1.27.3). This job tests exactly that line.
+  # Libraries: the go.mod `go` line is a promise to every importer. This job tests exactly that line.
   test-minimum:
     name: Test - ubuntu-latest - Go minimum
     runs-on: ubuntu-latest
