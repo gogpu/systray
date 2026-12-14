@@ -4,7 +4,7 @@ Thank you for your interest in contributing to gogpu/systray! This document cove
 
 ## Prerequisites
 
-- **Go 1.27+** ([download](https://go.dev/dl/))
+- **Go** — the minimum version is in [go.mod](go.mod) ([download](https://go.dev/dl/))
 - **golangci-lint** (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest`)
 - Platform SDK for the target OS (see [Platform Testing](#platform-testing) below)
 

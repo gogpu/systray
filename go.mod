@@ -1,6 +1,6 @@
 module github.com/gogpu/systray
 
-go 1.27
+go 1.27.0
 
 require (
 	github.com/go-webgpu/goffi v0.6.3

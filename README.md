@@ -22,6 +22,8 @@
   <a href="https://github.com/gogpu/systray"><img src="https://img.shields.io/badge/Pure_Go-Zero_CGO-brightgreen" alt="Zero CGO"></a>
 </p>
 
+**Requirements:** Go 1.27 or newer
+
 ---
 
 ## Features
@@ -51,8 +53,6 @@ All platform implementations use Pure Go FFI — no C compiler required.
 ```bash
 go get github.com/gogpu/systray
 ```
-
-**Requirements:** Go 1.27+
 
 ## Quick Start
 
