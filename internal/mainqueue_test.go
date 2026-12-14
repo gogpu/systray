@@ -2,7 +2,9 @@ package internal
 
 import (
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestOpsQueueFIFO(t *testing.T) {
@@ -117,6 +119,110 @@ func TestOpsQueueDispatchUnderLock(t *testing.T) {
 	}
 	q.drain()
 	<-done
+}
+
+// TestOpsQueueDrainDropsOpsAfterClose covers an op that closes the queue
+// mid-batch, like destroyOnMainThread: ops queued behind it in the same
+// drain must not run, and their callers must still be released.
+func TestOpsQueueDrainDropsOpsAfterClose(t *testing.T) {
+	q := newOpsQueue()
+
+	var ran []int
+	done1, ok1 := q.push(func() { ran = append(ran, 1) }, func() {})
+	done2, ok2 := q.push(func() {
+		ran = append(ran, 2)
+		q.close()
+	}, func() {})
+	done3, ok3 := q.push(func() { ran = append(ran, 3) }, func() {})
+	if !ok1 || !ok2 || !ok3 {
+		t.Fatal("push dropped on an open queue")
+	}
+
+	q.drain()
+
+	if len(ran) != 2 || ran[0] != 1 || ran[1] != 2 {
+		t.Fatalf("ops ran %v, want [1 2]: op behind close must be dropped", ran)
+	}
+	for i, done := range []<-chan struct{}{done1, done2, done3} {
+		select {
+		case <-done:
+		default:
+			t.Fatalf("done %d not closed after drain", i)
+		}
+	}
+}
+
+// TestOpsQueueDispatchNeverAfterClose stresses push against close: dispatch
+// runs under the queue lock, so no dispatch may observe the queue as closed
+// — the flag stands in for close() having returned.
+func TestOpsQueueDispatchNeverAfterClose(t *testing.T) {
+	q := newOpsQueue()
+	var closed atomic.Bool
+	var lateDispatches atomic.Int32
+
+	start := make(chan struct{})
+	const workers = 8
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for {
+				_, ok := q.push(func() {}, func() {
+					if closed.Load() {
+						lateDispatches.Add(1)
+					}
+				})
+				if !ok {
+					return
+				}
+			}
+		}()
+	}
+
+	close(start)
+	q.close()
+	closed.Store(true)
+	wg.Wait()
+
+	if n := lateDispatches.Load(); n != 0 {
+		t.Fatalf("dispatch ran %d times after close returned", n)
+	}
+}
+
+// TestOpsQueueCloseReleasesWaiters is the "queue full + Destroy" negative
+// test: ops are never drained (the run loop is gone), and close must still
+// release every caller waiting on its done channel.
+func TestOpsQueueCloseReleasesWaiters(t *testing.T) {
+	q := newOpsQueue()
+
+	const waiters = 64
+	dones := make([]<-chan struct{}, 0, waiters)
+	for range waiters {
+		done, ok := q.push(func() {}, func() {})
+		if !ok {
+			t.Fatal("push dropped on an open queue")
+		}
+		dones = append(dones, done)
+	}
+
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		for _, done := range dones {
+			<-done
+		}
+	}()
+
+	// Nobody drains: this is the state after the event loop has exited.
+	q.close()
+
+	select {
+	case <-released:
+	case <-time.After(10 * time.Second):
+		t.Fatal("close did not release queued waiters")
+	}
 }
 
 func TestOpsQueueConcurrentPushDrain(t *testing.T) {

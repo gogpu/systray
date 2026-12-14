@@ -3,6 +3,7 @@
 package internal
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/gogpu/systray/internal/darwin"
@@ -414,5 +415,47 @@ func TestUpdateItem_OutsideTrackedMenus_IsNoop(t *testing.T) {
 	stray := NewMenu().Add("Stray", nil)
 	if err := tray.UpdateItem(stray); err != nil {
 		t.Fatalf("UpdateItem for an untracked item: %v", err)
+	}
+}
+
+// TestDestroyIsIdempotent covers repeated and concurrent Destroy calls: the
+// cleanup must run once — the first destroy closes the ops queue and drain
+// drops the ops queued behind it — and ops pushed after the destroy ops must
+// not run against released objects. applyPendingUpdates plays the main
+// thread's drainUpdates: pass, since the test has no run loop.
+func TestDestroyIsIdempotent(t *testing.T) {
+	tray := newTestDarwinTray(t)
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tray.Destroy()
+		}()
+	}
+	wg.Wait()
+	tray.Destroy() // a sequential repeat must also be a no-op
+
+	// An op queued behind the destroy ops is dropped by the drain's closed
+	// check rather than run against the released objects.
+	ran := false
+	if _, ok := tray.pendingOps.push(func() { ran = true }, func() {}); !ok {
+		t.Fatal("push after concurrent Destroy was rejected before drain")
+	}
+
+	tray.applyPendingUpdates()
+
+	if ran {
+		t.Error("op queued behind Destroy ran")
+	}
+	tray.uiMu.Lock()
+	target := tray.target
+	tray.uiMu.Unlock()
+	if !target.IsNil() {
+		t.Error("Destroy did not release the click target")
+	}
+	if !tray.pendingOps.isClosed() {
+		t.Error("ops queue not closed after Destroy")
 	}
 }

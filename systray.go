@@ -124,6 +124,8 @@ func (t *SystemTray) Run() error {
 }
 
 // Remove destroys the tray icon and releases all resources.
+// After Remove, the tray's setters, Hide, ShowNotification, and the
+// setters of its menu items have no effect.
 func (t *SystemTray) Remove() {
 	t.impl.Remove()
 }

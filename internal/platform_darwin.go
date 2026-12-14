@@ -202,13 +202,21 @@ func initDarwinClasses() {
 
 // darwinTray implements PlatformTray using NSStatusBar/NSStatusItem.
 type darwinTray struct {
-	statusBar  darwin.ID // [NSStatusBar systemStatusBar]
+	statusBar darwin.ID // [NSStatusBar systemStatusBar]; set once in Create
+
+	// uiMu guards the AppKit object fields below. Worker goroutines read
+	// them for prechecks while the main thread rewrites them in
+	// Show/Hide/destroyOnMainThread and SetIcon/SetTemplateIcon write
+	// iconData, so every access takes uiMu. It is never held while
+	// acquiring pendingOps.mu or menuMu, and AppKit sends happen after it
+	// is released.
+	uiMu       sync.Mutex
 	statusItem darwin.ID // NSStatusItem
 	btn        darwin.ID // NSStatusBarButton (from [statusItem button])
 	target     darwin.ID // GoSystrayTarget instance for click action routing
+	iconData   []byte    // stored PNG for recovery after Hide/Show
 
 	callbacks *Callbacks
-	iconData  []byte // stored PNG for recovery after Hide/Show
 
 	// menuMu guards the menu bookkeeping below.
 	//
@@ -228,8 +236,7 @@ type darwinTray struct {
 	menuOpen bool       // an NSMenu is on screen right now
 	pending  *menuBuild // newest SetMenu queued behind the open menu
 
-	pendingUpdates chan menuItemSnapshot // buffered channel for main-thread dispatch
-	pendingOps     *opsQueue             // main-thread dispatch for tray-level setters
+	pendingOps *opsQueue // main-thread dispatch for all platform work
 }
 
 // menuBuild is one built NSMenu tree together with the lookup tables that
@@ -280,9 +287,8 @@ var (
 // NewPlatformTray creates a macOS system tray implementation.
 func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 	return &darwinTray{
-		callbacks:      callbacks,
-		pendingUpdates: make(chan menuItemSnapshot, 64),
-		pendingOps:     newOpsQueue(),
+		callbacks:  callbacks,
+		pendingOps: newOpsQueue(),
 	}
 }
 
@@ -325,16 +331,22 @@ func (t *darwinTray) Create() error {
 
 	// Create status item with variable length.
 	// [statusBar statusItemWithLength:NSVariableStatusItemLength]
-	t.statusItem = t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
-	if t.statusItem.IsNil() {
+	statusItem := t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
+	if statusItem.IsNil() {
 		return errors.New("darwin: failed to create NSStatusItem")
 	}
+	t.uiMu.Lock()
+	t.statusItem = statusItem
+	t.uiMu.Unlock()
 
 	// Get the button associated with the status item.
-	t.btn = t.statusItem.Send(darwinSels.button)
-	if t.btn.IsNil() {
+	btn := statusItem.Send(darwinSels.button)
+	if btn.IsNil() {
 		return errors.New("darwin: NSStatusItem has no button")
 	}
+	t.uiMu.Lock()
+	t.btn = btn
+	t.uiMu.Unlock()
 
 	// Register custom ObjC target class for click action routing.
 	targetClass, err := registerGoSystrayTarget()
@@ -343,23 +355,26 @@ func (t *darwinTray) Create() error {
 	}
 
 	// Create an instance of the target and set it on the button.
-	t.target = darwin.ID(targetClass).Send(darwinSels.alloc)
-	t.target = t.target.Send(darwinSels.init)
-	if t.target.IsNil() {
+	target := darwin.ID(targetClass).Send(darwinSels.alloc)
+	target = target.Send(darwinSels.init)
+	if target.IsNil() {
 		return errors.New("darwin: failed to create GoSystrayTarget")
 	}
+	t.uiMu.Lock()
+	t.target = target
+	t.uiMu.Unlock()
 
 	// Register in tray registry so ObjC callbacks can route to this instance.
 	trayRegistryMu.Lock()
-	trayRegistryMap[t.target.Ptr()] = t
+	trayRegistryMap[target.Ptr()] = t
 	trayRegistryMu.Unlock()
 
 	// Set the button's target to our GoSystrayTarget instance and its action
 	// to the trayClicked: selector. When the user clicks the status item
 	// button, the ObjC runtime sends trayClicked: to our target.
-	t.btn.SendPtr(darwinSels.setTarget, t.target.Ptr())
+	btn.SendPtr(darwinSels.setTarget, target.Ptr())
 	trayClickedSel := darwin.RegisterSelector("trayClicked:")
-	t.btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
+	btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
 
 	return nil
 }
@@ -451,7 +466,7 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 		darwin.ClassAddMethod(cls, darwin.RegisterSelector("menuDidClose:"), menuDidCloseIMP, "v@:@")
 
 		// Add drainUpdates: method — called on main thread via performSelectorOnMainThread.
-		// Drains the pendingUpdates channel and applies AppKit changes safely.
+		// Drains the pendingOps queue and applies AppKit changes safely.
 		drainUpdatesIMP := ffi.NewCallback(func(self, sel, sender uintptr) uintptr {
 			trayRegistryMu.RLock()
 			t := trayRegistryMap[self]
@@ -473,16 +488,24 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 // SetIcon sets the tray icon from PNG bytes.
 // The image is resized to 22x22 points, the standard macOS menu bar icon size.
 func (t *darwinTray) SetIcon(png []byte) error {
-	if t.statusItem.IsNil() || t.btn.IsNil() {
+	t.uiMu.Lock()
+	statusItem, btn := t.statusItem, t.btn
+	t.uiMu.Unlock()
+	if statusItem.IsNil() || btn.IsNil() {
 		return errors.New("darwin: tray not created")
 	}
 
+	t.uiMu.Lock()
 	t.iconData = png
+	t.uiMu.Unlock()
 
 	var ret error
 	t.runOnMain(func() {
-		if t.btn.IsNil() {
-			return // destroyed between the check and the drain
+		t.uiMu.Lock()
+		btn := t.btn
+		t.uiMu.Unlock()
+		if btn.IsNil() {
+			return // hidden or destroyed while the op was queued
 		}
 		nsImage := createNSImage(png, false)
 		if nsImage.IsNil() {
@@ -491,7 +514,7 @@ func (t *darwinTray) SetIcon(png []byte) error {
 		}
 
 		// [button setImage:nsImage]
-		t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
 	})
 
 	return ret
@@ -501,16 +524,24 @@ func (t *darwinTray) SetIcon(png []byte) error {
 // and the system automatically adjusts their appearance for the current menu
 // bar style (light/dark).
 func (t *darwinTray) SetTemplateIcon(png []byte) error {
-	if t.statusItem.IsNil() || t.btn.IsNil() {
+	t.uiMu.Lock()
+	statusItem, btn := t.statusItem, t.btn
+	t.uiMu.Unlock()
+	if statusItem.IsNil() || btn.IsNil() {
 		return errors.New("darwin: tray not created")
 	}
 
+	t.uiMu.Lock()
 	t.iconData = png
+	t.uiMu.Unlock()
 
 	var ret error
 	t.runOnMain(func() {
-		if t.btn.IsNil() {
-			return // destroyed between the check and the drain
+		t.uiMu.Lock()
+		btn := t.btn
+		t.uiMu.Unlock()
+		if btn.IsNil() {
+			return // hidden or destroyed while the op was queued
 		}
 		nsImage := createNSImage(png, true)
 		if nsImage.IsNil() {
@@ -519,7 +550,7 @@ func (t *darwinTray) SetTemplateIcon(png []byte) error {
 		}
 
 		// [button setImage:nsImage]
-		t.btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
+		btn.SendPtr(darwinSels.setImage, nsImage.Ptr())
 	})
 
 	return ret
@@ -560,14 +591,20 @@ func createNSImage(png []byte, template bool) darwin.ID {
 
 // SetTooltip sets the hover tooltip text.
 func (t *darwinTray) SetTooltip(text string) error {
-	if t.btn.IsNil() {
+	t.uiMu.Lock()
+	btn := t.btn
+	t.uiMu.Unlock()
+	if btn.IsNil() {
 		return errors.New("darwin: tray not created")
 	}
 
 	var ret error
 	t.runOnMain(func() {
-		if t.btn.IsNil() {
-			return // destroyed between the check and the drain
+		t.uiMu.Lock()
+		btn := t.btn
+		t.uiMu.Unlock()
+		if btn.IsNil() {
+			return // hidden or destroyed while the op was queued
 		}
 		nsStr := darwin.NewNSString(text)
 		if nsStr.IsNil() {
@@ -576,7 +613,7 @@ func (t *darwinTray) SetTooltip(text string) error {
 		}
 
 		// [button setToolTip:nsString]
-		t.btn.SendPtr(darwinSels.setToolTip, nsStr.Ptr())
+		btn.SendPtr(darwinSels.setToolTip, nsStr.Ptr())
 	})
 
 	return ret
@@ -592,14 +629,20 @@ func (t *darwinTray) SetTooltip(text string) error {
 // depend on that deferral, because a click is resolved through the NSMenuItem
 // AppKit sends (see menuItemClicked:).
 func (t *darwinTray) SetMenu(menu *Menu) error {
-	if t.statusItem.IsNil() {
+	t.uiMu.Lock()
+	statusItem := t.statusItem
+	t.uiMu.Unlock()
+	if statusItem.IsNil() {
 		return errors.New("darwin: tray not created")
 	}
 
 	var ret error
 	t.runOnMain(func() {
-		if t.statusItem.IsNil() {
-			return // destroyed between the check and the drain
+		t.uiMu.Lock()
+		statusItem := t.statusItem
+		t.uiMu.Unlock()
+		if statusItem.IsNil() {
+			return // destroyed while the op was queued
 		}
 
 		// Build the tree before publishing it, so an in-flight click can never
@@ -652,7 +695,10 @@ func (t *darwinTray) buildMenuTree(menu *Menu) (*menuBuild, error) {
 	build.menu = nsMenu
 
 	// menuWillOpen:/menuDidClose: are delivered to the target.
-	nsMenu.SendPtr(darwinSels.setDelegate, t.target.Ptr())
+	t.uiMu.Lock()
+	target := t.target
+	t.uiMu.Unlock()
+	nsMenu.SendPtr(darwinSels.setDelegate, target.Ptr())
 
 	return build, nil
 }
@@ -702,16 +748,19 @@ func (t *darwinTray) currentMenu() darwin.ID {
 // attachMenu makes build the menu the status item shows. Caller must not hold
 // menuMu: this calls into AppKit.
 func (t *darwinTray) attachMenu(build *menuBuild) {
-	if t.statusItem.IsNil() || build == nil {
+	t.uiMu.Lock()
+	statusItem := t.statusItem
+	t.uiMu.Unlock()
+	if statusItem.IsNil() || build == nil {
 		return
 	}
 	if build.menu.IsNil() {
 		// [statusItem setMenu:nil] — no menu, clicks fall through to the button.
-		t.statusItem.SendPtr(darwinSels.setMenu, 0)
+		statusItem.SendPtr(darwinSels.setMenu, 0)
 		return
 	}
 	// [statusItem setMenu:nsMenu]
-	t.statusItem.SendPtr(darwinSels.setMenu, build.menu.Ptr())
+	statusItem.SendPtr(darwinSels.setMenu, build.menu.Ptr())
 }
 
 // callbackForMenu returns the callback tagged on menuH for tag, resolved in the
@@ -881,7 +930,10 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 			}
 
 			// Set the target so Cocoa sends the action to our GoSystrayTarget.
-			nsItem.SendPtr(darwinSels.setTarget, t.target.Ptr())
+			t.uiMu.Lock()
+			target := t.target
+			t.uiMu.Unlock()
+			nsItem.SendPtr(darwinSels.setTarget, target.Ptr())
 
 			// Set tag for callback routing to the item's stable ID.
 			// [nsItem setTag:snapshot.id]
@@ -918,17 +970,13 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 }
 
 // UpdateItem dispatches a menu item update to the main thread.
-// AppKit requires all UI mutations on the main thread. We enqueue the snapshot
-// and call performSelectorOnMainThread to drain the queue safely.
+// AppKit requires all UI mutations on the main thread. The snapshot is
+// queued on the shared ops queue and applied by the drainUpdates: pass.
 func (t *darwinTray) UpdateItem(item *MenuItem) error {
 	return t.updateItem(item.snapshot())
 }
 
 func (t *darwinTray) updateItem(item menuItemSnapshot) error {
-	if t.target.IsNil() {
-		return nil
-	}
-
 	// The item can belong to the menu on screen and to a menu queued behind an
 	// open popup at the same time. Both are updated: the queued menu is not on
 	// screen yet, and applying the change to it now keeps it from being
@@ -937,12 +985,9 @@ func (t *darwinTray) updateItem(item menuItemSnapshot) error {
 		return nil
 	}
 
-	// Queue the captured state for main-thread processing.
-	t.pendingUpdates <- item
-
-	// Dispatch to main thread: [target performSelectorOnMainThread:@selector(drainUpdates:) withObject:nil waitUntilDone:YES]
-	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-		uintptr(darwinSels.drainUpdates), 0, 1) // waitUntilDone:YES
+	t.runOnMain(func() {
+		t.applyItemUpdate(item)
+	})
 
 	return nil
 }
@@ -996,54 +1041,71 @@ func isMainThread() bool {
 }
 
 // runOnMain runs op on the main thread and returns once it has run or been
-// dropped. A call made on the main thread itself runs op inline. A call from
-// another goroutine waits until op runs on the main thread — or is dropped
-// by Destroy — so a call from another goroutine before Run() blocks until
-// the run loop is running (also true of updateItem today). The dispatch
-// happens under the queue lock, so Destroy cannot release the target
-// between the check and the message. Results written inside op are safe to
-// read after runOnMain returns: the op's done channel closes after op
-// returns, which orders the writes for the waiting caller.
+// dropped. A call made on the main thread itself runs op inline, unless the
+// tray is already destroyed or the ops queue is closed. A call from another
+// goroutine waits until op runs on the main thread — or is dropped by
+// Destroy — so a call from another goroutine before Run() blocks until the
+// run loop is running (also true of updateItem). A call before Create, or
+// after Destroy, is dropped. Results written inside op are safe to read
+// after runOnMain returns: the op's done channel closes after op returns,
+// which orders the writes for the waiting caller.
 func (t *darwinTray) runOnMain(op func()) {
 	if isMainThread() {
+		t.uiMu.Lock()
+		target := t.target
+		t.uiMu.Unlock()
+		if target.IsNil() || t.pendingOps.isClosed() {
+			return
+		}
 		op()
 		return
 	}
-	if t.target.IsNil() {
-		return
-	}
 
-	done, ok := t.pendingOps.push(op, func() {
-		darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-			uintptr(darwinSels.drainUpdates), 0, 0) // waitUntilDone:NO
-	})
+	done, ok := t.postToMain(op)
 	if ok {
 		<-done
 	}
 }
 
-// applyPendingUpdates drains the pendingUpdates channel and the pendingOps
-// queue, and applies AppKit changes. MUST be called on the main thread (via
-// the drainUpdates: ObjC callback). A snapshot with a zero ID signals Destroy.
-// Both queues are drained completely each pass. Every updateItem and runOnMain
-// caller waits for its own queued work before returning — updateItem through
-// waitUntilDone:YES, runOnMain through the op's done channel — so calls from
-// one goroutine stay ordered and a queued call is always applied before its
-// caller returns.
-func (t *darwinTray) applyPendingUpdates() {
-	for {
-		t.pendingOps.drain()
-		select {
-		case item := <-t.pendingUpdates:
-			if item.id == 0 {
-				t.destroyOnMainThread()
-				return
-			}
-			t.applyItemUpdate(item)
-		default:
-			return
-		}
+// postToMain queues op for the next drainUpdates: pass on the main thread
+// and returns its done channel. ok is false when the op was dropped without
+// being queued: there is no click target to dispatch to (before Create), or
+// the queue is already closed (after Destroy). The dispatch runs inside
+// pendingOps.push under the queue lock, so close cannot release the target
+// between the closed check and the message.
+func (t *darwinTray) postToMain(op func()) (done <-chan struct{}, ok bool) {
+	t.uiMu.Lock()
+	target := t.target
+	t.uiMu.Unlock()
+	if target.IsNil() {
+		return nil, false
 	}
+	return t.pendingOps.push(op, t.dispatchDrainUpdates)
+}
+
+// dispatchDrainUpdates sends drainUpdates: to the click target for the next
+// main-thread pass. It runs inside pendingOps.push under the queue lock.
+// pendingOps.close runs before the target is released, so a dispatch either
+// sees a live target or a closed queue — never a released one.
+func (t *darwinTray) dispatchDrainUpdates() {
+	t.uiMu.Lock()
+	target := t.target
+	t.uiMu.Unlock()
+	if target.IsNil() {
+		return
+	}
+	darwin.MsgSend3Ptr(target, darwinSels.performSelectorOnMainThread,
+		uintptr(darwinSels.drainUpdates), 0, 0) // waitUntilDone:NO
+}
+
+// applyPendingUpdates drains the pendingOps queue. MUST be called on the
+// main thread (via the drainUpdates: ObjC callback). Every updateItem and
+// runOnMain caller waits for its own queued work before returning — through
+// the op's done channel — so calls from one goroutine stay ordered and a
+// queued call is always applied before its caller returns. Destroy queues
+// destroyOnMainThread without waiting, so it never blocks.
+func (t *darwinTray) applyPendingUpdates() {
+	t.pendingOps.drain()
 }
 
 // applyItemUpdate applies a single snapshot to the item's NSMenuItem in the
@@ -1089,7 +1151,7 @@ func (t *darwinTray) applyItemUpdate(item menuItemSnapshot) {
 //
 // The AppKit work runs on the main thread through runOnMain. A call from a
 // non-main goroutine before Create has no target to dispatch to and is
-// dropped, returning nil.
+// dropped, returning nil; the same applies after Destroy.
 func (t *darwinTray) ShowNotification(title, message string) error {
 	var ret error
 	t.runOnMain(func() {
@@ -1132,7 +1194,10 @@ func (t *darwinTray) ShowNotification(title, message string) error {
 // Show makes the tray icon visible. The status item is visible immediately
 // after Create(), so this is effectively a no-op unless Hide() was called.
 func (t *darwinTray) Show() error {
-	if !t.statusItem.IsNil() {
+	t.uiMu.Lock()
+	statusItem := t.statusItem
+	t.uiMu.Unlock()
+	if !statusItem.IsNil() {
 		// Already visible.
 		return nil
 	}
@@ -1144,7 +1209,10 @@ func (t *darwinTray) Show() error {
 
 	var ret error
 	t.runOnMain(func() {
-		if !t.statusItem.IsNil() {
+		t.uiMu.Lock()
+		statusItem := t.statusItem
+		t.uiMu.Unlock()
+		if !statusItem.IsNil() {
 			return // became visible while the op was queued
 		}
 		if t.statusBar.IsNil() {
@@ -1152,31 +1220,41 @@ func (t *darwinTray) Show() error {
 			return
 		}
 
-		t.statusItem = t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
-		if t.statusItem.IsNil() {
+		newItem := t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
+		if newItem.IsNil() {
 			ret = errors.New("darwin: failed to re-create NSStatusItem")
 			return
 		}
+		btn := newItem.Send(darwinSels.button)
 
-		t.btn = t.statusItem.Send(darwinSels.button)
+		t.uiMu.Lock()
+		t.statusItem = newItem
+		t.btn = btn
+		t.uiMu.Unlock()
 
 		// Restore icon if we had one.
-		if len(t.iconData) > 0 {
-			if err := t.SetIcon(t.iconData); err != nil {
+		t.uiMu.Lock()
+		iconData := t.iconData
+		t.uiMu.Unlock()
+		if len(iconData) > 0 {
+			if err := t.SetIcon(iconData); err != nil {
 				slog.Warn("darwin: failed to restore icon after Show", "err", err)
 			}
 		}
 
 		// Restore menu if we had one.
 		if nsMenu := t.currentMenu(); !nsMenu.IsNil() {
-			t.statusItem.SendPtr(darwinSels.setMenu, nsMenu.Ptr())
+			newItem.SendPtr(darwinSels.setMenu, nsMenu.Ptr())
 		}
 
 		// Restore target/action for click handling.
-		if !t.target.IsNil() && !t.btn.IsNil() {
-			t.btn.SendPtr(darwinSels.setTarget, t.target.Ptr())
+		t.uiMu.Lock()
+		target := t.target
+		t.uiMu.Unlock()
+		if !target.IsNil() && !btn.IsNil() {
+			btn.SendPtr(darwinSels.setTarget, target.Ptr())
 			trayClickedSel := darwin.RegisterSelector("trayClicked:")
-			t.btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
+			btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
 		}
 	})
 
@@ -1186,19 +1264,28 @@ func (t *darwinTray) Show() error {
 // Hide removes the status item from the menu bar without destroying the tray.
 // Call Show() to make it visible again.
 func (t *darwinTray) Hide() error {
-	if t.statusBar.IsNil() || t.statusItem.IsNil() {
+	t.uiMu.Lock()
+	statusItem := t.statusItem
+	t.uiMu.Unlock()
+	if t.statusBar.IsNil() || statusItem.IsNil() {
 		return nil
 	}
 
 	t.runOnMain(func() {
-		if t.statusBar.IsNil() || t.statusItem.IsNil() {
+		t.uiMu.Lock()
+		statusItem := t.statusItem
+		t.uiMu.Unlock()
+		if t.statusBar.IsNil() || statusItem.IsNil() {
 			return // already hidden
 		}
 
 		// [statusBar removeStatusItem:statusItem]
-		t.statusBar.SendPtr(darwinSels.removeStatusItem, t.statusItem.Ptr())
+		t.statusBar.SendPtr(darwinSels.removeStatusItem, statusItem.Ptr())
+
+		t.uiMu.Lock()
 		t.statusItem = 0
 		t.btn = 0
+		t.uiMu.Unlock()
 	})
 
 	return nil
@@ -1251,50 +1338,52 @@ func (t *darwinTray) Run() error {
 }
 
 // Destroy releases all resources associated with the tray icon.
-// Safe to call from any goroutine, and never blocks the caller. The AppKit
+// Safe to call from any goroutine, and never blocks the caller: the cleanup
+// is queued on the main thread without waiting on its done channel, and the
+// dispatch itself uses waitUntilDone:NO. It is idempotent — repeated and
+// concurrent calls run the cleanup once, because the first destroy closes
+// the ops queue and drain drops the ops queued behind it. The AppKit
 // cleanup and the event-loop stop are executed on the main thread
 // (drainUpdates:), so the ordering is deterministic:
 //
 //	final cleanup → [NSApp stop:] → wake event → [NSApp run] returns → Run() returns
 //
-// The drain is dispatched with waitUntilDone:NO because Destroy must never
-// block: if the shared event loop has already exited (e.g. another tray was
-// removed first), the performSelector would never be serviced and a blocking
-// wait would hang the caller. While the loop is running, the drain is
-// serviced before the wake event it posts, so cleanup always completes before
-// Run() returns.
+// While the loop is running, the drain is serviced before the wake event it
+// posts, so cleanup always completes before Run() returns. Like the
+// setters, a call before Create or after the tray was destroyed is a no-op.
 func (t *darwinTray) Destroy() {
-	if t.target.IsNil() {
-		return
-	}
-
-	// Queue cleanup for main thread execution.
-	t.pendingUpdates <- menuItemSnapshot{} // zero ID sentinel signals destroy
-
-	// Dispatch cleanup to main thread. waitUntilDone:NO.
-	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-		uintptr(darwinSels.drainUpdates), 0, 0) // waitUntilDone:NO
+	// Deferred even on the main thread, and the caller never waits on done.
+	t.postToMain(t.destroyOnMainThread)
 }
 
 // destroyOnMainThread performs the actual AppKit cleanup.
 // MUST be called on the main thread.
 func (t *darwinTray) destroyOnMainThread() {
-	// Ops queued after this point, and any still in flight, are dropped so
-	// nothing touches the released status item.
+	// Close the queue first: pushes after this point are rejected, and drain
+	// drops the rest of the current batch, so nothing queued behind this op
+	// touches the released objects below. close() takes the queue lock
+	// before the target is released under uiMu, so a dispatch either saw a
+	// live target or a closed queue — never a released one.
 	t.pendingOps.close()
 
 	// Remove the status item from the menu bar.
-	if !t.statusBar.IsNil() && !t.statusItem.IsNil() {
-		t.statusBar.SendPtr(darwinSels.removeStatusItem, t.statusItem.Ptr())
+	t.uiMu.Lock()
+	statusItem := t.statusItem
+	t.uiMu.Unlock()
+	if !t.statusBar.IsNil() && !statusItem.IsNil() {
+		t.statusBar.SendPtr(darwinSels.removeStatusItem, statusItem.Ptr())
 	}
 
 	// Unregister from tray registry before releasing the target. Only the final
 	// tray owns shutdown of the shared application event loop.
 	lastTray := false
 	var nsApp darwin.ID
-	if !t.target.IsNil() {
+	t.uiMu.Lock()
+	target := t.target
+	t.uiMu.Unlock()
+	if !target.IsNil() {
 		trayRegistryMu.Lock()
-		delete(trayRegistryMap, t.target.Ptr())
+		delete(trayRegistryMap, target.Ptr())
 		lastTray = shouldStopDarwinApplication(len(trayRegistryMap))
 		nsApp = runningNSApp
 		trayRegistryMu.Unlock()
@@ -1317,13 +1406,14 @@ func (t *darwinTray) destroyOnMainThread() {
 	}
 
 	// Release ObjC objects.
+	t.uiMu.Lock()
 	if !t.target.IsNil() {
 		t.target.Send(darwinSels.release)
 		t.target = 0
 	}
-
 	t.statusItem = 0
 	t.btn = 0
+	t.uiMu.Unlock()
 
 	// Stop the shared application and wake its event loop with a real event.
 	// [NSApp run] only re-checks the stop flag after processing an event; a

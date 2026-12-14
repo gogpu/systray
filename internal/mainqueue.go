@@ -51,6 +51,11 @@ func (q *opsQueue) push(f func(), dispatch func()) (done <-chan struct{}, ok boo
 // drain runs every queued op in FIFO order and closes its done, defer-style
 // so a panicking op still closes it. Ops pushed while draining wait for the
 // next pass. Must be called on the platform's main thread.
+//
+// If close runs while a batch is being drained — destroyOnMainThread is
+// itself a queued op — the ops behind it in the batch are dropped: their
+// done is closed without running f, so waiters return and nothing touches
+// released objects.
 func (q *opsQueue) drain() {
 	q.mu.Lock()
 	ops := q.ops
@@ -58,11 +63,22 @@ func (q *opsQueue) drain() {
 	q.mu.Unlock()
 
 	for _, op := range ops {
+		if q.isClosed() {
+			close(op.done)
+			continue
+		}
 		func() {
 			defer close(op.done)
 			op.f()
 		}()
 	}
+}
+
+// isClosed reports whether close has run.
+func (q *opsQueue) isClosed() bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.closed
 }
 
 // close marks the queue closed and closes the done of every queued op
