@@ -7,11 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`MenuItem.SetOnClick` and `MenuItem.InvokeClick`.** Replace an item's click handler at any time without rebuilding the menu; a click already dispatched may still run the previous handler. `InvokeClick` runs the click path synchronously on the caller's goroutine. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use, and callbacks run synchronously on the platform UI thread and must not block it. By @miantiao-me. ([#68](https://github.com/gogpu/systray/pull/68))
+
+### Changed
+
+- **`New` takes `*Options` and returns `(*SystemTray, error)`.** Passing `nil` uses the defaults. The error is the platform initialization failure, which was previously swallowed and returned a broken tray. `Options.ID` sets a stable tray identifier: the StatusNotifierItem `Id` on Linux, the basis for the `uID` on Windows, ignored on macOS; empty defaults to the executable's base name. Breaking: `systray.New()` becomes `systray.New(nil)`. By @miantiao-me. ([#70](https://github.com/gogpu/systray/pull/70))
+
 ### Fixed
 
 - **Go memory handed to native code as `uintptr` is now kept alive and in place.** A `uintptr` holding a Go address is invisible to the GC and the stack copier; only a conversion written directly in a `syscall` / `x/sys/windows` `Call` argument list is protected. Windows: `MENUITEMINFOW.dwTypeData` (read by `SetMenuItemInfoW` through the struct) is now a typed pointer, so the menu label can no longer be collected during the call. macOS: the class name and method type encoding (`objc_allocateClassPair`, `class_addMethod`), the `NSString` UTF-8 bytes and the `NSData` source bytes are pinned with `runtime.Pinner` for the call, since goffi argument slots and the `msgSend` wrapper carry them as plain `uintptr`. A source-level guard test (`TestFFIPointersArePinned`) fails on any new unpinned case.
 - **Windows: the tray tooltip now shows on hover.** With `NOTIFYICON_VERSION_4` the shell shows the standard tooltip only when `NIF_SHOWTIP` is set, and the tray never set it. By @AndyM1H. ([#47](https://github.com/gogpu/systray/pull/47))
 - **Clicking a menu item could activate a different item's callback when `SetMenu` rebuilt the menu while it was open.** Every backend renumbered its native item IDs on each `SetMenu`, so a click resolved against the menu on screen was looked up in the replacement's map. Menu items now carry stable IDs, and a rebuild that arrives while a menu is displayed is queued and applied when the menu closes (Windows: when `TrackPopupMenu` returns; macOS: in `NSMenuDelegate`'s `menuDidClose:`). On macOS the click is resolved through the `NSMenuItem` AppKit sends, so it reaches the item of the menu it was tagged in even though `menuDidClose:` is delivered before the selected item's action. The displayed menu therefore keeps dispatching its own items for the whole interaction, and a stale ID can only ever resolve to the same item or to nothing — never to a different one. A `SetLabel`/`SetChecked`/`SetDisabled` that arrives while a rebuild is queued is applied to that rebuild as well, and a queued `SetMenu(nil)` removes the menu instead of being dropped. On Windows this also removes the destroy-while-tracked undefined behavior and the unsynchronized menu-state access. ([#39](https://github.com/gogpu/systray/issues/39))
+- **Linux: a StatusNotifierWatcher starting after the application left the tray unregistered.** The watcher signals are now subscribed before the first registration, so a watcher that appears late is still noticed and the icon registers. By @miantiao-me. ([#65](https://github.com/gogpu/systray/pull/65))
+- **Linux: clearing a menu item's icon left the old icon in place.** The removal is now announced in the `removed` list of `ItemsPropertiesUpdated`, and only when the item actually had an icon. By @miantiao-me. ([#67](https://github.com/gogpu/systray/pull/67))
+- **A failed platform initialization now releases what was already created.** `Destroy` runs on a failed `Create`, and the closed Linux connection is cleared so setters after a successful `Create` and `Remove` no longer panic. By @miantiao-me. ([#66](https://github.com/gogpu/systray/pull/66))
 
 ## [0.3.0] - 2026-08-30
 
