@@ -76,6 +76,10 @@ var darwinSels struct {
 
 	// NSObject main-thread dispatch
 	performSelectorOnMainThread darwin.SEL // performSelectorOnMainThread:withObject:waitUntilDone:
+	drainUpdates                darwin.SEL // drainUpdates: (GoSystrayTarget)
+
+	// NSThread
+	isMainThread darwin.SEL // +[NSThread isMainThread]
 
 	// NSDate
 	distantPast   darwin.SEL
@@ -103,6 +107,7 @@ var darwinClasses struct {
 	NSAutoreleasePool        darwin.Class
 	NSUserNotificationCenter darwin.Class
 	NSUserNotification       darwin.Class
+	NSThread                 darwin.Class
 }
 
 func initDarwinSels() {
@@ -160,6 +165,10 @@ func initDarwinSels() {
 
 		darwinSels.performSelectorOnMainThread = darwin.RegisterSelector(
 			"performSelectorOnMainThread:withObject:waitUntilDone:")
+		darwinSels.drainUpdates = darwin.RegisterSelector("drainUpdates:")
+
+		// NSThread
+		darwinSels.isMainThread = darwin.RegisterSelector("isMainThread")
 
 		// NSDate
 		darwinSels.distantPast = darwin.RegisterSelector("distantPast")
@@ -187,6 +196,7 @@ func initDarwinClasses() {
 		darwinClasses.NSAutoreleasePool = darwin.GetClass("NSAutoreleasePool")
 		darwinClasses.NSUserNotificationCenter = darwin.GetClass("NSUserNotificationCenter")
 		darwinClasses.NSUserNotification = darwin.GetClass("NSUserNotification")
+		darwinClasses.NSThread = darwin.GetClass("NSThread")
 	})
 }
 
@@ -358,6 +368,8 @@ func (t *darwinTray) Create() error {
 // handles button click actions. The class is created once and reused.
 func registerGoSystrayTarget() (darwin.Class, error) {
 	goSystrayTargetClassOnce.Do(func() {
+		initDarwinSels()
+
 		nsObjectClass := darwin.GetClass("NSObject")
 		if nsObjectClass == 0 {
 			errGoSystrayTargetClass = darwin.ErrClassNotFound
@@ -449,7 +461,7 @@ func registerGoSystrayTarget() (darwin.Class, error) {
 			}
 			return 0
 		})
-		darwin.ClassAddMethod(cls, darwin.RegisterSelector("drainUpdates:"), drainUpdatesIMP, "v@:@")
+		darwin.ClassAddMethod(cls, darwinSels.drainUpdates, drainUpdatesIMP, "v@:@")
 
 		darwin.RegisterClassPair(cls)
 		goSystrayTargetClass = cls
@@ -929,9 +941,8 @@ func (t *darwinTray) updateItem(item menuItemSnapshot) error {
 	t.pendingUpdates <- item
 
 	// Dispatch to main thread: [target performSelectorOnMainThread:@selector(drainUpdates:) withObject:nil waitUntilDone:YES]
-	drainSel := darwin.RegisterSelector("drainUpdates:")
 	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-		uintptr(drainSel), 0, 1) // waitUntilDone:YES
+		uintptr(darwinSels.drainUpdates), 0, 1) // waitUntilDone:YES
 
 	return nil
 }
@@ -975,33 +986,50 @@ func (t *darwinTray) itemHandles(id uint32) []darwin.ID {
 	return handles
 }
 
-// runOnMain dispatches op to the main thread through the same drainUpdates:
-// mechanism item updates use. waitUntilDone:YES applies the op before
-// runOnMain returns, so callers can report errors captured inside op, and a
-// call made on the main thread itself runs inline. If the tray has no target
-// yet, or anymore after Destroy, the op is dropped, matching updateItem's
-// behavior when the menu does not exist.
+// isMainThread reports whether the calling goroutine is on the main thread,
+// via +[NSThread isMainThread]. AppKit requires its calls there. BOOL is a
+// signed char, returned in the low byte of the message result.
+func isMainThread() bool {
+	initDarwinSels()
+	initDarwinClasses()
+	return (darwinClasses.NSThread.Send(darwinSels.isMainThread) & 0xff) != 0
+}
+
+// runOnMain runs op on the main thread and returns once it has run or been
+// dropped. A call made on the main thread itself runs op inline. A call from
+// another goroutine waits until op runs on the main thread — or is dropped
+// by Destroy — so a call from another goroutine before Run() blocks until
+// the run loop is running (also true of updateItem today). The dispatch
+// happens under the queue lock, so Destroy cannot release the target
+// between the check and the message. Results written inside op are safe to
+// read after runOnMain returns: the op's done channel closes after op
+// returns, which orders the writes for the waiting caller.
 func (t *darwinTray) runOnMain(op func()) {
+	if isMainThread() {
+		op()
+		return
+	}
 	if t.target.IsNil() {
 		return
 	}
 
-	if !t.pendingOps.push(op) {
-		return
+	done, ok := t.pendingOps.push(op, func() {
+		darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
+			uintptr(darwinSels.drainUpdates), 0, 0) // waitUntilDone:NO
+	})
+	if ok {
+		<-done
 	}
-
-	drainSel := darwin.RegisterSelector("drainUpdates:")
-	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-		uintptr(drainSel), 0, 1) // waitUntilDone:YES
 }
 
 // applyPendingUpdates drains the pendingUpdates channel and the pendingOps
 // queue, and applies AppKit changes. MUST be called on the main thread (via
 // the drainUpdates: ObjC callback). A snapshot with a zero ID signals Destroy.
-// Both queues are drained completely each pass: every updateItem and runOnMain
-// call dispatches this drain with waitUntilDone:YES, so a queued call is always
-// applied before its caller returns and the two queues cannot reorder across
-// passes.
+// Both queues are drained completely each pass. Every updateItem and runOnMain
+// caller waits for its own queued work before returning — updateItem through
+// waitUntilDone:YES, runOnMain through the op's done channel — so calls from
+// one goroutine stay ordered and a queued call is always applied before its
+// caller returns.
 func (t *darwinTray) applyPendingUpdates() {
 	for {
 		t.pendingOps.drain()
@@ -1217,9 +1245,8 @@ func (t *darwinTray) Destroy() {
 	t.pendingUpdates <- menuItemSnapshot{} // zero ID sentinel signals destroy
 
 	// Dispatch cleanup to main thread. waitUntilDone:NO.
-	drainSel := darwin.RegisterSelector("drainUpdates:")
 	darwin.MsgSend3Ptr(t.target, darwinSels.performSelectorOnMainThread,
-		uintptr(drainSel), 0, 0) // waitUntilDone:NO
+		uintptr(darwinSels.drainUpdates), 0, 0) // waitUntilDone:NO
 }
 
 // destroyOnMainThread performs the actual AppKit cleanup.

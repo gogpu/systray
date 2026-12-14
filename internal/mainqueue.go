@@ -1,53 +1,79 @@
 package internal
 
-import "sync/atomic"
+import "sync"
+
+// queuedOp is one callback waiting to run on the platform's main thread,
+// with done closed once it has run or been dropped.
+type queuedOp struct {
+	f    func()
+	done chan struct{}
+}
 
 // opsQueue buffers callbacks that a worker goroutine wants applied on
 // the platform's main thread, for platforms where the UI API is not
-// thread-safe (macOS AppKit). Push blocks when the buffer is full, like
-// a channel send; the platform dispatches drain onto the main thread.
-// Once closed (the tray is being destroyed), pushes are dropped and
-// drain discards queued ops instead of running them, so nothing touches
-// released objects.
+// thread-safe (macOS AppKit). It is a mutex-protected slice, not a channel:
+// each caller waits for its own op before returning, so a goroutine has at
+// most one outstanding op and the slice stays bounded by the number of
+// calling goroutines — push can never block. Once closed (the tray is being
+// destroyed), pushes are dropped and close closes the done of every queued
+// op without running it, so waiters return and nothing touches released
+// objects.
 type opsQueue struct {
-	ops    chan func()
-	closed atomic.Bool
+	mu     sync.Mutex
+	ops    []queuedOp
+	closed bool
 }
-
-const opsQueueSize = 64
 
 func newOpsQueue() *opsQueue {
-	return &opsQueue{ops: make(chan func(), opsQueueSize)}
+	return &opsQueue{}
 }
 
-// push queues op for the next drain. It reports whether op was queued;
-// on a closed queue op is dropped and never runs.
-func (q *opsQueue) push(op func()) bool {
-	if q.closed.Load() {
-		return false
+// push queues f for the next drain and calls dispatch before returning, all
+// under the queue lock, so close cannot run between the closed check and the
+// dispatch. dispatch must not block. It returns the op's done channel —
+// closed once f has run on the main thread, or once the op is dropped by
+// close — or ok=false when the queue is already closed: f never runs and
+// dispatch is not called.
+func (q *opsQueue) push(f func(), dispatch func()) (done <-chan struct{}, ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if q.closed {
+		return nil, false
 	}
-	q.ops <- op
-	return true
+
+	op := queuedOp{f: f, done: make(chan struct{})}
+	q.ops = append(q.ops, op)
+	dispatch()
+	return op.done, true
 }
 
-// drain runs every queued op in FIFO order until the queue is empty.
-// On a closed queue it discards the ops without running them.
-// Must be called on the platform's main thread.
+// drain runs every queued op in FIFO order and closes its done, defer-style
+// so a panicking op still closes it. Ops pushed while draining wait for the
+// next pass. Must be called on the platform's main thread.
 func (q *opsQueue) drain() {
-	for {
-		select {
-		case op := <-q.ops:
-			if q.closed.Load() {
-				continue
-			}
-			op()
-		default:
-			return
-		}
+	q.mu.Lock()
+	ops := q.ops
+	q.ops = nil
+	q.mu.Unlock()
+
+	for _, op := range ops {
+		func() {
+			defer close(op.done)
+			op.f()
+		}()
 	}
 }
 
-// close marks the queue closed: queued and future ops are dropped.
+// close marks the queue closed and closes the done of every queued op
+// without running it, so callers waiting on a dropped op return.
 func (q *opsQueue) close() {
-	q.closed.Store(true)
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	q.closed = true
+	for _, op := range q.ops {
+		close(op.done)
+	}
+	q.ops = nil
 }
