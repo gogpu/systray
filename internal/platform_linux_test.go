@@ -182,3 +182,90 @@ func TestLinuxTraySetExternalID(t *testing.T) {
 		t.Errorf("sniID() after clearing external ID = %q, want %q", got, tray.busName)
 	}
 }
+
+func TestAboutToShowReportsStaleLayout(t *testing.T) {
+	t.Parallel()
+
+	tray := newTestLinuxTray()
+	sub := NewMenu()
+	sub.Add("Child", nil)
+	menu := NewMenu()
+	container := menu.AddSubmenu("Sub", sub)
+	plain := menu.Add("Plain", nil)
+
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu: %v", err)
+	}
+
+	subID := tray.itemIDs[container.ID()]
+	plainID := tray.itemIDs[plain.ID()]
+	if subID == 0 || plainID == 0 {
+		t.Fatalf("menu IDs not assigned: sub=%d plain=%d", subID, plainID)
+	}
+
+	svc := &dbusMenuService{tray: tray}
+
+	// Never served: the host must fetch the submenu.
+	if stale, _ := svc.AboutToShow(subID); !stale {
+		t.Fatal("first AboutToShow(submenu) = false, want true")
+	}
+	// The reply served it at the current revision; a second open is fresh.
+	if stale, _ := svc.AboutToShow(subID); stale {
+		t.Fatal("second AboutToShow(submenu) = true, want false")
+	}
+
+	// GetLayout marks the parent as served too.
+	if _, _, err := svc.GetLayout(subID, 1, nil); err != nil {
+		t.Fatalf("GetLayout: %v", err)
+	}
+	if stale, _ := svc.AboutToShow(subID); stale {
+		t.Fatal("AboutToShow after GetLayout = true, want false")
+	}
+
+	// A rebuild bumps the revision: the layout is stale once, then fresh again.
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu rebuild: %v", err)
+	}
+	if stale, _ := svc.AboutToShow(subID); !stale {
+		t.Fatal("AboutToShow after rebuild = false, want true")
+	}
+	if stale, _ := svc.AboutToShow(subID); stale {
+		t.Fatal("AboutToShow after rebuild, second call = true, want false")
+	}
+
+	// Non-submenu ids have no layout to refresh.
+	if stale, _ := svc.AboutToShow(plainID); stale {
+		t.Fatal("AboutToShow(plain item) = true, want false")
+	}
+
+	// GetLayout with depth 0 returns no children, so it serves nothing.
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu rebuild 2: %v", err)
+	}
+	if _, _, err := svc.GetLayout(subID, 0, nil); err != nil {
+		t.Fatalf("GetLayout depth 0: %v", err)
+	}
+	if stale, _ := svc.AboutToShow(subID); !stale {
+		t.Fatal("AboutToShow after depth-0 GetLayout = false, want true (nothing was served)")
+	}
+
+	// AboutToShowGroup reports only the stale submenus and flags bad ids.
+	updates, idErrors, _ := svc.AboutToShowGroup([]int32{subID, subID, plainID, 9999})
+	if len(updates) != 0 {
+		t.Errorf("AboutToShowGroup updates = %v, want none on a fresh layout", updates)
+	}
+	if len(idErrors) != 2 || idErrors[0] != plainID || idErrors[1] != 9999 {
+		t.Errorf("AboutToShowGroup idErrors = %v, want [%d %d]", idErrors, plainID, 9999)
+	}
+
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu rebuild 3: %v", err)
+	}
+	updates, idErrors, _ = svc.AboutToShowGroup([]int32{subID, plainID})
+	if len(updates) != 1 || updates[0] != subID {
+		t.Errorf("AboutToShowGroup updates = %v, want [%d]", updates, subID)
+	}
+	if len(idErrors) != 1 || idErrors[0] != plainID {
+		t.Errorf("AboutToShowGroup idErrors = %v, want [%d]", idErrors, plainID)
+	}
+}

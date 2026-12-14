@@ -67,12 +67,13 @@ type linuxTray struct {
 	trayID     TrayID
 	callbacks  *Callbacks
 
-	menu        *Menu
-	menuItems   map[int32]*MenuItem // stable dbus id -> item for Event dispatch
-	itemIDs     map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
-	itemHasIcon map[int32]bool      // dbus menu item IDs that currently have icon-data set
-	nextMenuID  int32               // monotonic, never reset or reused (0 is the root)
-	menuRev     uint32              // layout revision for dbusmenu
+	menu         *Menu
+	menuItems    map[int32]*MenuItem // stable dbus id -> item for Event dispatch
+	itemIDs      map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
+	itemHasIcon  map[int32]bool      // dbus menu item IDs that currently have icon-data set
+	layoutServed map[int32]uint32    // parent dbus id -> menuRev its children were last served at
+	nextMenuID   int32               // monotonic, never reset or reused (0 is the root)
+	menuRev      uint32              // layout revision for dbusmenu
 
 	iconPixmap []dbusPixmap // cached ARGB pixmap
 	tooltip    string
@@ -86,13 +87,14 @@ type linuxTray struct {
 // NewPlatformTray creates a Linux system tray implementation via D-Bus SNI.
 func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 	return &linuxTray{
-		callbacks:   callbacks,
-		menuItems:   make(map[int32]*MenuItem),
-		itemIDs:     make(map[uint32]int32),
-		itemHasIcon: make(map[int32]bool),
-		nextMenuID:  1,
-		status:      sniStatusPassive,
-		quit:        make(chan struct{}),
+		callbacks:    callbacks,
+		menuItems:    make(map[int32]*MenuItem),
+		itemIDs:      make(map[uint32]int32),
+		itemHasIcon:  make(map[int32]bool),
+		layoutServed: make(map[int32]uint32),
+		nextMenuID:   1,
+		status:       sniStatusPassive,
+		quit:         make(chan struct{}),
 	}
 }
 
@@ -422,6 +424,13 @@ func (t *linuxTray) SetMenu(menu *Menu) error {
 			delete(t.itemHasIcon, id)
 		}
 	}
+	for id := range t.layoutServed {
+		if id != 0 {
+			if _, ok := t.menuItems[id]; !ok {
+				delete(t.layoutServed, id)
+			}
+		}
+	}
 	t.menuRev++
 	rev := t.menuRev
 	t.mu.Unlock()
@@ -745,11 +754,21 @@ type dbusMenuService struct {
 
 // GetLayout returns the menu tree starting from parentID.
 func (m *dbusMenuService) GetLayout(parentID int32, recursionDepth int32, propertyNames []string) (uint32, menuLayout, *dbus.Error) {
-	m.tray.mu.RLock()
-	defer m.tray.mu.RUnlock()
+	m.tray.mu.Lock()
+	defer m.tray.mu.Unlock()
 
 	rev := m.tray.menuRev
 	layout := m.buildLayout(parentID, recursionDepth, 0)
+
+	// Record that this parent's children were served at rev, so AboutToShow
+	// does not ask the host to fetch them again until the revision changes.
+	// recursionDepth 0 returns no children, so there is nothing served.
+	if recursionDepth != 0 {
+		if m.tray.layoutServed == nil {
+			m.tray.layoutServed = make(map[int32]uint32)
+		}
+		m.tray.layoutServed[parentID] = rev
+	}
 
 	return rev, layout, nil
 }
@@ -901,9 +920,31 @@ func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, tim
 }
 
 // AboutToShow is called before a submenu is shown. Returns whether the
-// layout needs updating.
+// layout needs updating: true when the submenu's children were never served at
+// the current menu revision, so the host fetches GetLayout again.
 func (m *dbusMenuService) AboutToShow(id int32) (bool, *dbus.Error) {
-	return false, nil
+	return m.tray.markLayoutStale(id), nil
+}
+
+// markLayoutStale reports whether the submenu's layout is stale since it was
+// last served, and records the current revision as served. Non-submenu ids
+// have no layout to refresh and answer false.
+func (t *linuxTray) markLayoutStale(id int32) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if id != 0 {
+		item, ok := t.menuItems[id]
+		if !ok || item.Type != MenuItemSubmenu {
+			return false
+		}
+	}
+	if t.layoutServed == nil {
+		t.layoutServed = make(map[int32]uint32)
+	}
+	served, seen := t.layoutServed[id]
+	t.layoutServed[id] = t.menuRev
+	return !seen || served != t.menuRev
 }
 
 // EventGroup handles a batch of menu events.
@@ -920,10 +961,24 @@ func (m *dbusMenuService) EventGroup(events []menuEvent) ([]int32, *dbus.Error) 
 	return idErrors, nil
 }
 
-// AboutToShowGroup handles a batch of AboutToShow calls.
+// AboutToShowGroup handles a batch of AboutToShow calls: it returns the ids
+// whose layout needs updating, and the ids that were not found.
 func (m *dbusMenuService) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error) {
-	// No updates needed for any items.
-	return []int32{}, []int32{}, nil
+	updates := make([]int32, 0, len(ids))
+	idErrors := make([]int32, 0)
+	for _, id := range ids {
+		m.tray.mu.RLock()
+		item, ok := m.tray.menuItems[id]
+		m.tray.mu.RUnlock()
+		if id != 0 && (!ok || item.Type != MenuItemSubmenu) {
+			idErrors = append(idErrors, id)
+			continue
+		}
+		if m.tray.markLayoutStale(id) {
+			updates = append(updates, id)
+		}
+	}
+	return updates, idErrors, nil
 }
 
 // --- PNG to ARGB conversion ---
