@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Raise the Go floor to 1.27**: Go 1.25 is out of support since 1.27 shipped, 1.26 leaves the support window when 1.28 ships (~Feb 2027), and one supported version keeps the CI matrix honest. The root and tools modules now declare `go 1.27`, and CI runs on 1.27.
+- **Requires Go 1.27 or newer (was Go 1.25).** Go 1.25 is out of support since 1.27 shipped, 1.26 leaves the support window when 1.28 ships (~Feb 2027), and one supported version keeps the CI matrix honest. The root and tools modules declare `go 1.27.0`, and CI runs on 1.27.
 - **`New` takes `*Options` and returns `(*SystemTray, error)`.** Passing `nil` uses the defaults. The error is the platform initialization failure, which was previously swallowed and returned a broken tray. `Options.ID` sets a stable tray identifier: the StatusNotifierItem `Id` on Linux, the basis for the `uID` on Windows, ignored on macOS; empty defaults to the executable's base name. Breaking: `systray.New()` becomes `systray.New(nil)`. By @miantiao-me. ([#70](https://github.com/gogpu/systray/pull/70))
 
 ### Fixed

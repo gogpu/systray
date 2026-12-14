@@ -1,6 +1,6 @@
 module github.com/gogpu/systray/tools
 
-go 1.27
+go 1.27.0
 
 tool github.com/psampaz/go-mod-outdated
 
