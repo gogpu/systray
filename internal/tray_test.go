@@ -738,3 +738,50 @@ func TestTray_SetTemplateIcon_WithoutSupportingPlatform(t *testing.T) {
 		t.Errorf("tray.TemplateIcon length = %d, want 2", len(tray.TemplateIcon))
 	}
 }
+
+// --- SetAppIcon with optional platform interface ---
+
+type mockAppIconPlatform struct {
+	mockPlatformTray
+	appIcon string
+}
+
+func (m *mockAppIconPlatform) SetAppIcon(icon string) {
+	m.appIcon = icon
+}
+
+func TestTray_SetAppIcon_WithSupportingPlatform(t *testing.T) {
+	t.Parallel()
+
+	mock := &mockAppIconPlatform{}
+	tray := &Tray{
+		ID:       NewTrayID(),
+		Platform: mock,
+	}
+
+	tray.SetAppIcon("com.example.app")
+	if tray.AppIcon != "com.example.app" {
+		t.Errorf("tray.AppIcon = %q, want com.example.app", tray.AppIcon)
+	}
+	if mock.appIcon != "com.example.app" {
+		t.Errorf("platform.appIcon = %q, want com.example.app", mock.appIcon)
+	}
+}
+
+func TestTray_SetAppIcon_WithoutSupportingPlatform(t *testing.T) {
+	t.Parallel()
+
+	// Basic mockPlatformTray does NOT implement SetAppIcon.
+	mock := &mockPlatformTray{}
+	tray := &Tray{
+		ID:       NewTrayID(),
+		Platform: mock,
+	}
+
+	tray.SetAppIcon("com.example.app")
+
+	// Should still store the value even without platform support.
+	if tray.AppIcon != "com.example.app" {
+		t.Errorf("tray.AppIcon = %q, want com.example.app", tray.AppIcon)
+	}
+}
