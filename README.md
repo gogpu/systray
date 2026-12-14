@@ -30,7 +30,7 @@
 
 - **Pure Go** — zero CGO on all platforms. Single binary, easy cross-compilation
 - **Multiple trays** — create as many tray icons as you need
-- **Context menus** — nested menus with checkboxes, separators, icons, and submenus
+- **Context menus** — nested menus with checkboxes, radio groups, separators, icons, and submenus
 - **Notifications** — balloon tips (Windows), notification center (macOS), D-Bus notifications (Linux)
 - **Dark mode** — automatic icon switching for light/dark themes (Windows)
 - **Template icons** — macOS-native monochrome icons that adapt to system theme
@@ -148,22 +148,25 @@ menu := systray.NewMenu()
 
 item := menu.Add("Label", onClick)                   // Normal item → *MenuItem
 check := menu.AddCheckbox("Toggle", checked, onChange) // Checkbox → *MenuItem
+radio := menu.AddRadio("mode", "Dark", onSelect)       // Radio item in group "mode" → *MenuItem
 menu.AddSeparator()                                    // Separator → *Menu (chaining)
 sub := menu.AddSubmenu("More", submenu)                // Submenu → *MenuItem
 icon := menu.AddWithIcon("Save", iconPNG, onClick)     // With icon → *MenuItem
 ```
 
-`Add`, `AddCheckbox`, `AddSubmenu`, `AddWithIcon` return `*MenuItem` for dynamic updates. `AddSeparator` returns `*Menu` for chaining.
+`Add`, `AddCheckbox`, `AddRadio`, `AddSubmenu`, `AddWithIcon` return `*MenuItem` for dynamic updates. `AddSeparator` returns `*Menu` for chaining.
 
 ### Dynamic Menu Updates
 
-Update menu items at runtime from any goroutine — thread-safe, changes are applied in-place via native platform APIs (no menu rebuild). On macOS, updates are automatically dispatched to the main thread:
+Update menu items at runtime from any goroutine — thread-safe, changes are applied in-place via native platform APIs (no menu rebuild). On macOS, updates are automatically dispatched to the main thread. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use; callbacks run synchronously on the platform UI thread and must not block it:
 
 ```go
 item.SetLabel("New Label")     // Change display text
 check.SetChecked(false)        // Change checked state
 sub.SetDisabled(true)          // Disable/enable
 icon.SetIcon(newIconPNG)       // Change icon
+item.SetOnClick(newHandler)    // Replace the click handler
+item.InvokeClick()             // Run the click path (checkbox/radio selection, then the handler)
 
 // Thread-safe getters
 if check.IsChecked() { ... }   // Read current state

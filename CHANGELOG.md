@@ -5,18 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.0] - 2026-12-14
 
 ### Added
 
 - **`MenuItem.SetOnClick` and `MenuItem.InvokeClick`.** Replace an item's click handler at any time without rebuilding the menu; a click already dispatched may still run the previous handler. `InvokeClick` runs the click path synchronously on the caller's goroutine. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use, and callbacks run synchronously on the platform UI thread and must not block it. By @miantiao-me. ([#68](https://github.com/gogpu/systray/pull/68))
 - **`SetAppIcon()`** — sets the `app_icon` sent with Linux D-Bus notifications: an icon theme name or a file path. Previously hardcoded as an empty string (no icon). An empty value keeps today's behaviour. ([#38](https://github.com/gogpu/systray/issues/38))
+- **Radio menu items: `Menu.AddRadio(group, label, onClick)`.** Items in a named group render as native radio items: clicking one checks it, unchecks its group mates, and runs its handler. `SetChecked(true)` applies the same selection from code, and `InvokeClick` follows the click path. Windows, macOS and Linux. By @miantiao-me. ([#69](https://github.com/gogpu/systray/pull/69))
 
 ### Changed
 
 - **Requires Go 1.27 or newer (was Go 1.25).** Go 1.25 is out of support since 1.27 shipped, 1.26 leaves the support window when 1.28 ships (~Feb 2027), and one supported version keeps the CI matrix honest. The root and tools modules declare `go 1.27.0`, and CI runs on 1.27.
 - **`New` takes `*Options` and returns `(*SystemTray, error)`.** Passing `nil` uses the defaults. The error is the platform initialization failure, which was previously swallowed and returned a broken tray. `Options.ID` sets a stable tray identifier: the StatusNotifierItem `Id` on Linux, the basis for the `uID` on Windows, ignored on macOS; empty defaults to the executable's base name. Breaking: `systray.New()` becomes `systray.New(nil)`. By @miantiao-me. ([#70](https://github.com/gogpu/systray/pull/70))
 - **deps:** goffi v0.6.3 → v0.6.9 — Go 1.27 floor; System V variadic AL fix (float and double variadic arguments to variadic C callees such as objc_msgSend); type-descriptor validation; arm64 struct layout and fakecgo spill-slot fixes.
+- **deps:** godbus v5.2.2 → v5.2.4, x/sys v0.47.0 → v0.51.0.
 
 ### Fixed
 
@@ -27,6 +29,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux: clearing a menu item's icon left the old icon in place.** The removal is now announced in the `removed` list of `ItemsPropertiesUpdated`, and only when the item actually had an icon. By @miantiao-me. ([#67](https://github.com/gogpu/systray/pull/67))
 - **A failed platform initialization now releases what was already created.** `Destroy` runs on a failed `Create`, and the closed Linux connection is cleared so setters after a successful `Create` and `Remove` no longer panic. By @miantiao-me. ([#66](https://github.com/gogpu/systray/pull/66))
 - **Linux: submenus could open blank on hosts that cache the first layout.** `AboutToShow` always answered "nothing changed", so a host that fetched the shallow initial layout never re-fetched a submenu (i3bar and cinnamon with default settings both show it). It now reports a submenu's layout as stale once per menu revision change, and `AboutToShowGroup` lists the stale submenus. ([#48](https://github.com/gogpu/systray/issues/48), [#74](https://github.com/gogpu/systray/pull/74))
+
+### Migration
+
+`New` takes `*Options` and returns an error. Pass `nil` for the defaults, or `&systray.Options{ID: "my-tray"}` for a stable tray ID:
+
+```go
+// before
+tray := systray.New()
+
+// after
+tray, err := systray.New(nil)
+if err != nil {
+    log.Fatal(err)
+}
+```
 
 ## [0.3.0] - 2026-08-30
 
@@ -154,7 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run() message loop for standalone usage
 - 72 tests, 84% public API coverage
 
-[Unreleased]: https://github.com/gogpu/systray/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/gogpu/systray/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/gogpu/systray/compare/v0.2.8...v0.3.0
 [0.2.8]: https://github.com/gogpu/systray/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/gogpu/systray/compare/v0.2.6...v0.2.7
