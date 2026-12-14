@@ -3,7 +3,7 @@
 //
 // Key features:
 //   - Multiple independent tray icons per application
-//   - Context menus with nested submenus, checkboxes, and separators
+//   - Context menus with nested submenus, checkboxes, radio groups, and separators
 //   - OS-level notifications (balloon tips, notification center, D-Bus)
 //   - Dark mode icon switching and macOS template images
 //   - Builder pattern for fluent API

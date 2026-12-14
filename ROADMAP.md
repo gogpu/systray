@@ -4,20 +4,21 @@
 
 ---
 
-## Current State: v0.2.0
+## Current State: v0.4.0
 
 All three platforms implemented and production-ready:
 
 - **Windows** — Shell_NotifyIconW, context menus, balloon notifications, dark mode auto-switching, explorer crash recovery, dynamic menu updates via SetMenuItemInfoW
 - **macOS** — NSStatusBar/NSStatusItem via goffi ObjC runtime, template icons, NSMenu, NSUserNotification, per-instance callback routing, dynamic menu updates via NSMenuItem setTitle/setState/setEnabled
-- **Linux** — D-Bus StatusNotifierItem (SNI) via godbus, com.canonical.dbusmenu, org.freedesktop.Notifications, watcher re-registration, private D-Bus connection per tray, ItemsPropertiesUpdated for dynamic updates
-- **Public API** — builder pattern, multiple trays, click/doubleclick/rightclick handlers, dynamic menu updates (SetLabel/SetChecked/SetDisabled/SetIcon)
-- **86 tests**, 85% coverage on public API
+- **Linux** — D-Bus StatusNotifierItem (SNI) via godbus, com.canonical.dbusmenu, org.freedesktop.Notifications, watcher re-registration, private D-Bus connection per tray, ItemsPropertiesUpdated for dynamic updates, notification app_name/app_icon
+- **Public API** — `New(*Options) (*SystemTray, error)` with a stable tray ID, multiple trays, click/double-click/right-click handlers, checkbox and radio menu items (`AddCheckbox`, `AddRadio(group, …)`), item icons, submenus, dynamic updates (`SetLabel`, `SetChecked`, `SetDisabled`, `SetIcon`, `SetOnClick`, `InvokeClick`), thread-safe from any goroutine with callbacks on the platform UI thread
+- **134 tests** (host build) with **96% coverage** of the public package
 
 ### Release History
 
 | Version | Date | Key Changes |
 |---------|------|-------------|
+| **v0.4.0** | 2026-12-14 | Go 1.27 floor, goffi v0.6.9, `New(*Options)` returning an error and taking a stable ID (breaking), radio menu items, `SetOnClick`/`InvokeClick` and the thread-safety contract, `SetAppIcon`, Linux AboutToShow fix, stable-ID click dispatch, FFI pointer pinning |
 | **v0.3.0** | 2026-08-30 | SetAppName (#35), SetMenu(nil) (#29), multi-tray lifecycle (#30), macOS CGS crash (#33), race fix (#31) |
 | **v0.2.8** | 2026-08-06 | Windows submenu container UpdateItem: position-based lookup (PR #27 by @nange) |
 | **v0.2.7** | 2026-08-06 | macOS submenu UpdateItem: nsItems map replaces itemWithTag (PR #24 by @nange) |
@@ -36,32 +37,22 @@ All three platforms implemented and production-ready:
 
 ## Upcoming
 
-### v0.2.0 — Platform Polish
+Open work and planned features; pending contributor PRs are listed by issue/PR number.
 
-- [ ] macOS: UNUserNotificationCenter (modern notifications API, macOS 11+)
-- [ ] macOS: test on Apple Silicon (M1/M2/M3/M4) + Intel
-- [ ] Linux: test on KDE Plasma, GNOME + AppIndicator extension, XFCE, Sway/waybar
-- [ ] Linux: X11 XEmbed fallback for legacy DEs without SNI
-- [ ] Windows: GUID-based icon identification (persistent across app restarts)
-- [ ] Windows: balloon notification callbacks (click on balloon)
-- [ ] SVG icon support (render to PNG at correct size)
-- [ ] HiDPI icon handling (provide @1x and @2x)
-
-### v0.3.0 — gogpu Integration
-
-- [ ] `gogpu.App.NewSystemTray()` — lifecycle-managed tray within gogpu app
-- [ ] Window attachment — click tray to toggle window near tray position
-- [ ] Minimize-to-tray pattern — `SetQuitBehavior(QuitOnExplicitQuit)`
-- [ ] Shared message loop — tray events within gogpu event loop (no separate Run())
-
-### v0.4.0 — Advanced Features
-
-- [ ] Notification actions (buttons, reply field)
-- [ ] Notification images/icons
-- [ ] Menu item icons on all platforms
-- [x] ~~Dynamic menu updates (add/remove items at runtime)~~ — shipped in v0.2.0
-- [ ] Accessibility — screen reader support for tray menus
-- [ ] Tray icon animation (rotating/pulsing for attention)
+- macOS: apply tray-level updates on the main thread (#55, #71; PR #56)
+- macOS: keep the status item alive inside host applications (#49; PR #50)
+- macOS: dispatch double-click callbacks (#41; PR #42)
+- macOS: `SetDarkModeIcon` for light and dark menu bars (PR #58), `SetDisabled` for menu items (PR #60)
+- Windows: make `SetDarkModeIcon` switch live on theme changes (PR #59)
+- Linux: toggle checkbox items on click (#45; PR #46)
+- Menu lifecycle hooks `OnMenuOpen`/`OnMenuClose` (#64; PR #76)
+- Menu accelerators (shortcut metadata)
+- Notification actions (buttons, reply field) and notification images
+- Tray icon animation, accessibility — screen reader support for tray menus
+- Linux: X11 XEmbed fallback for legacy DEs without SNI
+- Windows: GUID-based icon identification, balloon notification callbacks
+- SVG icon support, HiDPI icon handling
+- gogpu integration: lifecycle-managed tray and shared message loop
 
 ### v1.0.0 — Stable API
 

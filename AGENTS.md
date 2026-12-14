@@ -4,7 +4,7 @@
 
 ## What is systray
 
-systray provides cross-platform system tray (notification area) functionality: icon, tooltip, context menus with submenus/checkboxes, and OS-level notifications. Uses native APIs on each platform via Pure Go FFI — no C compiler required.
+systray provides cross-platform system tray (notification area) functionality: icon, tooltip, context menus with submenus, checkboxes and radio groups, and OS-level notifications. Uses native APIs on each platform via Pure Go FFI — no C compiler required.
 
 Part of the [GoGPU ecosystem](https://github.com/gogpu) — but fully standalone, usable in any Go application.
 
@@ -47,7 +47,7 @@ if err := tray.Run(); err != nil {
 
 ```bash
 go build ./...                              # build
-go test ./...                               # test (86 tests)
+go test ./...                               # test
 golangci-lint run --timeout=5m              # lint
 cd examples/basic && go run .               # run example
 ```
@@ -77,20 +77,21 @@ Three-layer pattern (Qt6 QPlatformSystemTrayIcon): public API → platform inter
 ## Key Features
 
 - Multiple independent tray icons per application (per-instance callback routing)
-- Context menus: items, checkboxes, separators, submenus, icons
-- **Dynamic menu updates:** `MenuItem.SetLabel()`, `SetChecked()`, `SetDisabled()`, `SetIcon()` — in-place native updates on all platforms
+- Context menus: items, checkboxes, radio groups, separators, submenus, icons
+- **Dynamic menu updates:** `MenuItem.SetLabel()`, `SetChecked()`, `SetDisabled()`, `SetIcon()`, `SetOnClick()` — in-place native updates on all platforms; `InvokeClick()` runs the click path. All exported methods are safe for concurrent use; callbacks run on the platform UI thread
 - OS-level notifications (balloon tips / notification center / D-Bus)
 - Dark mode auto-switching (Windows) + template icons (macOS)
 - Click, double-click, right-click handlers
 
 ## Menu API
 
-`Menu.Add()`, `AddCheckbox()`, `AddSubmenu()`, `AddWithIcon()` return `*MenuItem` for dynamic updates. `AddSeparator()` returns `*Menu` for chaining.
+`Menu.Add()`, `AddCheckbox()`, `AddRadio()`, `AddSubmenu()`, `AddWithIcon()` return `*MenuItem` for dynamic updates. `AddSeparator()` returns `*Menu` for chaining.
 
 ```go
 menu := systray.NewMenu()
 status := menu.Add("Status: idle", nil)
 check := menu.AddCheckbox("Auto-refresh", true, nil)
+mode := menu.AddRadio("mode", "Dark", nil)
 menu.AddSeparator()
 sub := menu.AddSubmenu("Options", optionsMenu)
 menu.Add("Quit", quitFn)
@@ -98,6 +99,7 @@ menu.Add("Quit", quitFn)
 // Update at runtime:
 status.SetLabel("Status: running")
 check.SetChecked(false)
+mode.SetChecked(true)
 sub.SetDisabled(true)
 ```
 
