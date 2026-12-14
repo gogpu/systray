@@ -307,3 +307,94 @@ func TestMenuItem_SetIcon_Public(t *testing.T) {
 		t.Errorf("icon length = %d, want 2", len(item.impl.Icon))
 	}
 }
+
+func TestMenuItem_SetOnClick_Public(t *testing.T) {
+	t.Parallel()
+
+	calls := 0
+	item := NewMenu().Add("Refresh", nil)
+	item.SetOnClick(func() { calls++ })
+	item.InvokeClick()
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	item.SetOnClick(nil)
+	item.InvokeClick()
+	if calls != 1 {
+		t.Fatalf("calls after clearing = %d, want 1", calls)
+	}
+}
+
+func TestMenuItem_ConcurrentSetLabelSetOnClickIsChecked(t *testing.T) {
+	t.Parallel()
+
+	item := NewMenu().AddCheckbox("Toggle", false, func() {})
+	done := make(chan struct{}, 3)
+
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for range 200 {
+			item.SetLabel("A")
+			item.SetLabel("B")
+		}
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for range 200 {
+			item.SetOnClick(func() {})
+			item.SetOnClick(nil)
+		}
+	}()
+	go func() {
+		defer func() { done <- struct{}{} }()
+		for i := range 200 {
+			item.SetChecked(i%2 == 0)
+			_ = item.IsChecked()
+		}
+	}()
+
+	for range 200 {
+		item.InvokeClick()
+	}
+	for range 3 {
+		<-done
+	}
+}
+
+func TestMenuRadioPublicAPI(t *testing.T) {
+	t.Parallel()
+
+	menu := NewMenu()
+	var clicked string
+	var checkedInCallback bool
+
+	light := menu.AddRadio("theme", "Light", func() { clicked = "light" })
+	menu.AddSeparator()
+	dark := menu.AddRadio("theme", "Dark", nil)
+	dark.impl.OnClick = func() {
+		checkedInCallback = dark.IsChecked() && !light.IsChecked()
+		clicked = "dark"
+	}
+	compact := menu.AddRadio("density", "Compact", nil)
+
+	if light.impl.Type != MenuItemRadio || light.IsChecked() || dark.IsChecked() {
+		t.Fatalf("initial radio state = type:%d light:%v dark:%v", light.impl.Type, light.IsChecked(), dark.IsChecked())
+	}
+
+	light.SetChecked(true)
+	compact.SetChecked(true)
+	if !light.IsChecked() || dark.IsChecked() || !compact.IsChecked() {
+		t.Fatal("SetChecked(true) failed to manage explicit radio group state")
+	}
+
+	dark.InvokeClick()
+	if !checkedInCallback || clicked != "dark" || light.IsChecked() || !dark.IsChecked() || !compact.IsChecked() {
+		t.Fatalf("InvokeClick radio state: cb=%v clicked=%q light=%v dark=%v compact=%v",
+			checkedInCallback, clicked, light.IsChecked(), dark.IsChecked(), compact.IsChecked())
+	}
+
+	dark.SetChecked(false)
+	if dark.IsChecked() {
+		t.Fatal("SetChecked(false) did not uncheck radio item")
+	}
+}

@@ -2,6 +2,8 @@ package internal
 
 import (
 	"bytes"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -643,4 +645,182 @@ func (u *mockUpdater) UpdateItem(item *MenuItem) error {
 		u.onUpdate(item)
 	}
 	return nil
+}
+
+func TestMenuItemSetOnClickAndInvokeClick(t *testing.T) {
+	t.Parallel()
+
+	calls := make([]string, 0, 2)
+	item := NewMenu().Add("Action", nil)
+	// Invoking with a nil handler is a safe no-op.
+	item.InvokeClick()
+
+	item.SetOnClick(func() { calls = append(calls, "first") })
+	item.InvokeClick()
+
+	item.SetOnClick(func() { calls = append(calls, "second") })
+	item.InvokeClick()
+
+	item.SetOnClick(nil)
+	item.InvokeClick()
+
+	if len(calls) != 2 || calls[0] != "first" || calls[1] != "second" {
+		t.Fatalf("calls = %v, want [first second]", calls)
+	}
+}
+
+func TestMenuItemSetOnClickConcurrent(t *testing.T) {
+	t.Parallel()
+
+	item := NewMenu().AddCheckbox("Action", false, func() {})
+	var wg sync.WaitGroup
+	wg.Add(4)
+
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			item.SetLabel(fmt.Sprintf("Action %d", i))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			item.SetOnClick(func() {})
+			item.SetOnClick(nil)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := range 200 {
+			item.SetChecked(i%2 == 0)
+			_ = item.IsChecked()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for range 200 {
+			item.InvokeClick()
+		}
+	}()
+
+	wg.Wait()
+}
+
+func TestMenuRadioExplicitGroupsAndMutualExclusion(t *testing.T) {
+	t.Parallel()
+
+	menu := NewMenu()
+	var observedChecked bool
+	var clicks []string
+
+	themeLight := menu.AddRadio("theme", "Light", func() {
+		clicks = append(clicks, "light")
+	})
+	menu.AddSeparator()
+	otherGroup := menu.AddRadio("size", "Large", func() {
+		clicks = append(clicks, "large")
+	})
+	normal := menu.Add("Normal", nil)
+	checkbox := menu.AddCheckbox("Auto", true, nil)
+	// Same group key ("theme") separated by non-radio items and another group.
+	themeDark := menu.AddRadio("theme", "Dark", nil)
+	themeDark.OnClick = func() {
+		observedChecked = themeDark.IsChecked() && !themeLight.IsChecked()
+		clicks = append(clicks, "dark")
+	}
+
+	if themeLight.Type != MenuItemRadio || themeDark.Type != MenuItemRadio || themeLight.Type == checkbox.Type {
+		t.Fatal("radio items must have MenuItemRadio type")
+	}
+	if themeLight.Group != "theme" || otherGroup.Group != "size" {
+		t.Fatalf("groups = (%q, %q), want (theme, size)", themeLight.Group, otherGroup.Group)
+	}
+	if themeLight.IsChecked() || themeDark.IsChecked() || otherGroup.IsChecked() {
+		t.Fatal("newly added radio items must start unchecked")
+	}
+	if normal.Type != MenuItemNormal {
+		t.Fatal("normal item corrupted")
+	}
+
+	// Wire updater to verify native updates are dispatched for both unchecked
+	// sibling and newly checked item.
+	var updated []menuItemSnapshot
+	var mu sync.Mutex
+	setMenuSnapshotUpdater(menu, snapshotUpdaterFunc(func(s menuItemSnapshot) error {
+		mu.Lock()
+		updated = append(updated, s)
+		mu.Unlock()
+		return nil
+	}))
+
+	themeLight.SetChecked(true)
+	otherGroup.SetChecked(true)
+	if !themeLight.IsChecked() || themeDark.IsChecked() || !otherGroup.IsChecked() || !checkbox.IsChecked() {
+		t.Fatal("selecting radio items in distinct groups must not interfere")
+	}
+
+	// Clicking themeDark via InvokeClick must check themeDark, uncheck themeLight
+	// before running OnClick, leave otherGroup and checkbox untouched, and push
+	// updates for both changed radio items.
+	updated = nil
+	themeDark.InvokeClick()
+	if !observedChecked {
+		t.Fatal("radio state must be updated before OnClick executes")
+	}
+	if themeLight.IsChecked() || !themeDark.IsChecked() || !otherGroup.IsChecked() || !checkbox.IsChecked() {
+		t.Fatal("InvokeClick must enforce mutual exclusion within the explicit group only")
+	}
+	if len(clicks) != 1 || clicks[0] != "dark" {
+		t.Fatalf("clicks = %v, want [dark]", clicks)
+	}
+	if len(updated) != 2 || updated[0].id != themeLight.ID() || updated[0].checked || updated[1].id != themeDark.ID() || !updated[1].checked {
+		t.Fatalf("dispatched updates = %+v, want uncheck themeLight then check themeDark", updated)
+	}
+
+	// Dynamically added radio item with the same group key joins the group.
+	themeSystem := menu.AddRadio("theme", "System", nil)
+	themeSystem.SetChecked(true)
+	if themeDark.IsChecked() || !themeSystem.IsChecked() {
+		t.Fatal("dynamically appended radio item must uncheck previous selection in its group")
+	}
+
+	// Explicitly unchecking a radio item clears only that item.
+	themeSystem.SetChecked(false)
+	if themeSystem.IsChecked() || !otherGroup.IsChecked() {
+		t.Fatal("SetChecked(false) must only uncheck the target radio item")
+	}
+}
+
+func TestMenuRadioConcurrentSelection(t *testing.T) {
+	t.Parallel()
+
+	menu := NewMenu()
+	items := make([]*MenuItem, 4)
+	for i := range items {
+		items[i] = menu.AddRadio("mode", "Option", func() {})
+	}
+
+	var wg sync.WaitGroup
+	for _, it := range items {
+		wg.Add(1)
+		go func(item *MenuItem) {
+			defer wg.Done()
+			for range 100 {
+				item.SetChecked(true)
+				item.InvokeClick()
+				_ = item.IsChecked()
+			}
+		}(it)
+	}
+	wg.Wait()
+
+	checkedCount := 0
+	for _, it := range items {
+		if it.IsChecked() {
+			checkedCount++
+		}
+	}
+	if checkedCount != 1 {
+		t.Fatalf("checkedCount = %d, want exactly 1", checkedCount)
+	}
 }

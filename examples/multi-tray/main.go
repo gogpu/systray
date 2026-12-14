@@ -22,8 +22,17 @@ func main() {
 	// Second tray: blue icon.
 	iconBlue := generateCircleIcon(22, color.RGBA{R: 40, G: 80, B: 220, A: 255})
 
-	tray1 := systray.New()
-	tray2 := systray.New()
+	tray1, err := systray.New(&systray.Options{ID: "gogpu-multi-tray-red"})
+	if err != nil {
+		fmt.Println("New tray1 error:", err)
+		os.Exit(1)
+	}
+	tray2, err := systray.New(&systray.Options{ID: "gogpu-multi-tray-blue"})
+	if err != nil {
+		tray1.Remove()
+		fmt.Println("New tray2 error:", err)
+		os.Exit(1)
+	}
 
 	// Menu for tray 1.
 	menu1 := systray.NewMenu()

@@ -52,7 +52,7 @@ All platform implementations use Pure Go FFI — no C compiler required.
 go get github.com/gogpu/systray
 ```
 
-**Requirements:** Go 1.25+
+**Requirements:** Go 1.27+
 
 ## Quick Start
 
@@ -67,7 +67,11 @@ import (
 )
 
 func main() {
-    tray := systray.New()
+    tray, err := systray.New(nil)
+    if err != nil {
+        fmt.Println("error:", err)
+        os.Exit(1)
+    }
 
     // Build context menu
     menu := systray.NewMenu()
@@ -103,7 +107,7 @@ func main() {
 
 ```go
 // Create and lifecycle
-tray := systray.New()              // Create a new system tray icon
+tray, err := systray.New(nil)      // Create a new system tray icon (pass &systray.Options{...} to configure)
 tray.Show()                        // Show tray icon
 tray.Hide()                        // Hide tray icon (without removing)
 tray.Run()                         // Block and pump the platform message loop
@@ -125,6 +129,8 @@ tray.OnRightClick(fn func())       // Right click handler
 
 // Notifications
 tray.ShowNotification(title, message string)  // OS-level notification
+tray.SetAppName(name string)       // Linux: app_name sent with notifications
+tray.SetAppIcon(icon string)       // Linux: icon theme name or file path (app_icon)
 
 // Position (Windows only; macOS/Linux return zeros)
 x, y, w, h := tray.Bounds()       // Tray icon screen position
@@ -168,8 +174,18 @@ if sub.IsDisabled() { ... }
 
 ```go
 // Each tray is independent with its own icon, menu, and handlers
-mainTray := systray.New().SetIcon(appIcon).SetMenu(mainMenu).Show()
-statusTray := systray.New().SetIcon(statusIcon).SetTooltip("Status: OK").Show()
+mainTray, err := systray.New(&systray.Options{ID: "my-app-main"})
+if err != nil {
+    return err
+}
+mainTray.SetIcon(appIcon).SetMenu(mainMenu).Show()
+
+statusTray, err := systray.New(&systray.Options{ID: "my-app-status"})
+if err != nil {
+    mainTray.Remove()
+    return err
+}
+statusTray.SetIcon(statusIcon).SetTooltip("Status: OK").Show()
 ```
 
 ## Dark Mode
@@ -204,6 +220,8 @@ tray.ShowNotification("Update Available", "Version 2.0 is ready to install.")
 | **macOS** | `NSUserNotification` / Notification Center | Requires notification permission on macOS 13+ |
 | **Linux** | `org.freedesktop.Notifications` D-Bus | Works on GNOME, KDE, XFCE, and other FreeDesktop-compliant DEs |
 
+On Linux, `SetAppName()` and `SetAppIcon()` set the application name and the icon shown in notifications — the freedesktop `app_name` and `app_icon` parameters. The icon may be an icon theme name or a file path; both default to empty (no icon).
+
 ## Icon Guidelines
 
 | Platform | Recommended Size | Format | Notes |
@@ -219,7 +237,7 @@ For macOS, use `SetTemplateIcon()` with a **monochrome** PNG (only alpha channel
 ## Architecture
 
 ```
-systray.New()  ->  SystemTray (public API)
+systray.New(opts)  ->  SystemTray (public API)
                        |
                   PlatformTray (internal interface)
                        |
@@ -242,7 +260,10 @@ import (
 )
 
 // Create tray icon alongside your gogpu app
-tray := systray.New()
+tray, err := systray.New(nil)
+if err != nil {
+    return err
+}
 tray.SetIcon(icon).SetMenu(menu).Show()
 
 // Show/hide window on tray click

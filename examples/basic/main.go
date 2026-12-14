@@ -17,7 +17,11 @@ func main() {
 	// Dark mode icon: bright cyan (visible on dark taskbar backgrounds).
 	iconDark := generateIcon(22, color.RGBA{R: 0, G: 230, B: 230, A: 255})
 
-	tray := systray.New()
+	tray, err := systray.New(nil)
+	if err != nil {
+		fmt.Println("New error:", err)
+		os.Exit(1)
+	}
 
 	menu := systray.NewMenu()
 	menu.Add("Hello", func() { fmt.Println("Hello clicked!") })

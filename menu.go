@@ -12,6 +12,7 @@ const (
 	MenuItemCheckbox  = internal.MenuItemCheckbox
 	MenuItemSeparator = internal.MenuItemSeparator
 	MenuItemSubmenu   = internal.MenuItemSubmenu
+	MenuItemRadio     = internal.MenuItemRadio
 )
 
 // MenuItem represents a single item in a context menu.
@@ -35,7 +36,8 @@ func (item *MenuItem) SetLabel(label string) {
 	item.impl.SetLabel(label)
 }
 
-// SetChecked changes the checked state.
+// SetChecked changes the checked state. For radio items, passing true also
+// unchecks all other radio items sharing the same group key in the menu.
 func (item *MenuItem) SetChecked(checked bool) {
 	item.impl.SetChecked(checked)
 }
@@ -48,6 +50,23 @@ func (item *MenuItem) SetDisabled(disabled bool) {
 // SetIcon changes the menu item icon.
 func (item *MenuItem) SetIcon(png []byte) {
 	item.impl.SetIcon(png)
+}
+
+// SetOnClick replaces the item's click handler under the item's mutex without
+// rebuilding the menu. Safe for concurrent use from any goroutine. A click
+// already dispatched on the platform UI thread may still run the previous
+// handler. Callbacks run synchronously on the platform UI thread (Windows
+// message loop, macOS main thread, Linux D-Bus dispatch) and must not block it.
+func (item *MenuItem) SetOnClick(fn func()) {
+	item.impl.SetOnClick(fn)
+}
+
+// InvokeClick runs the item's click path synchronously on the caller's
+// goroutine. For radio items, it checks the item and unchecks all other items
+// in the same group before invoking the click callback. Safe for concurrent
+// use from any goroutine; no-op when no click handler is set.
+func (item *MenuItem) InvokeClick() {
+	item.impl.InvokeClick()
 }
 
 // Menu represents a context menu for a system tray icon.
@@ -70,6 +89,16 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 // Clicking the item toggles its checked state before onClick runs, so onClick sees the new state
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
 	item := m.impl.AddCheckbox(label, checked, onClick)
+	return &MenuItem{impl: item}
+}
+
+// AddRadio appends an unchecked radio menu item belonging to the explicit group
+// key and returns it for dynamic updates. Clicking the item, calling
+// InvokeClick, or calling SetChecked(true) checks this item and unchecks all
+// other radio items sharing the same group key in this menu, then invokes
+// onClick on the click path.
+func (m *Menu) AddRadio(group, label string, onClick func()) *MenuItem {
+	item := m.impl.AddRadio(group, label, onClick)
 	return &MenuItem{impl: item}
 }
 

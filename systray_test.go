@@ -1,6 +1,8 @@
 package systray
 
 import (
+	"errors"
+	"path/filepath"
 	"testing"
 
 	"github.com/gogpu/systray/internal"
@@ -22,18 +24,27 @@ func newTestTray(t *testing.T) (*SystemTray, *testPlatform) {
 
 // testPlatform implements internal.PlatformTray and internal.MenuItemUpdater for testing.
 type testPlatform struct {
-	created         bool
-	icon            []byte
-	tooltip         string
-	menu            *internal.Menu
-	visible         bool
-	destroyed       bool
-	notifTitle      string
-	notifMsg        string
-	lastUpdatedItem *internal.MenuItem
+	created            bool
+	createErr          error
+	externalID         string
+	externalIDAtCreate string
+	callbacks          *internal.Callbacks
+	icon               []byte
+	tooltip            string
+	menu               *internal.Menu
+	visible            bool
+	destroyed          bool
+	notifTitle         string
+	notifMsg           string
+	lastUpdatedItem    *internal.MenuItem
 }
 
-func (m *testPlatform) Create() error                     { m.created = true; return nil }
+func (m *testPlatform) SetExternalID(id string) { m.externalID = id }
+func (m *testPlatform) Create() error {
+	m.created = true
+	m.externalIDAtCreate = m.externalID
+	return m.createErr
+}
 func (m *testPlatform) SetIcon(png []byte) error          { m.icon = png; return nil }
 func (m *testPlatform) SetTooltip(text string) error      { m.tooltip = text; return nil }
 func (m *testPlatform) SetMenu(menu *internal.Menu) error { m.menu = menu; return nil }
@@ -412,7 +423,7 @@ func TestSystemTray_BuilderChaining_MinimalQuickStart(t *testing.T) {
 	t.Parallel()
 
 	// Replicate the quick start from doc.go:
-	//   tray := systray.New()
+	//   tray, err := systray.New(nil)
 	//   tray.SetIcon(iconPNG).SetTooltip("My App").SetMenu(menu).Show()
 	tray, mock := newTestTray(t)
 	menu := NewMenu()
@@ -528,5 +539,143 @@ func TestMenuItem_ID_Unique(t *testing.T) {
 
 	if item1.impl.ID() == item2.impl.ID() {
 		t.Error("menu items should have unique IDs")
+	}
+}
+
+// --- New / Options tests ---
+
+func stubNewPlatformTray(t *testing.T, mock *testPlatform) {
+	t.Helper()
+	orig := newPlatformTray
+	newPlatformTray = func(callbacks *internal.Callbacks) internal.PlatformTray {
+		mock.callbacks = callbacks
+		return mock
+	}
+	t.Cleanup(func() {
+		newPlatformTray = orig
+	})
+}
+
+func stubExecutablePath(t *testing.T, path string, err error) {
+	t.Helper()
+	orig := executablePath
+	executablePath = func() (string, error) {
+		return path, err
+	}
+	t.Cleanup(func() {
+		executablePath = orig
+	})
+}
+
+func TestNew_NilOptionsUsesExecutableDefaultID(t *testing.T) {
+	mock := &testPlatform{}
+	stubNewPlatformTray(t, mock)
+	stubExecutablePath(t, filepath.Join("usr", "local", "bin", "demo-app.exe"), nil)
+
+	tray, err := New(nil)
+	if err != nil {
+		t.Fatalf("New(nil) returned unexpected error: %v", err)
+	}
+	if tray == nil || tray.ID() == 0 {
+		t.Fatal("New(nil) returned invalid tray")
+	}
+	if !mock.created {
+		t.Error("platform.Create was not called")
+	}
+	if mock.destroyed {
+		t.Error("platform.Destroy should not be called on success")
+	}
+	if mock.externalIDAtCreate != "demo-app" {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, "demo-app")
+	}
+}
+
+func TestNew_ExplicitIDAppliedBeforeCreate(t *testing.T) {
+	mock := &testPlatform{}
+	stubNewPlatformTray(t, mock)
+
+	tray, err := New(&Options{ID: "com.example.demo"})
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+	if mock.externalIDAtCreate != "com.example.demo" {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, "com.example.demo")
+	}
+
+	// Fluent setters must update the shared Callbacks pointer held by platform.
+	updated := false
+	tray.OnClick(func() { updated = true })
+	mock.callbacks.OnClick()
+	if !updated {
+		t.Error("platform did not observe OnClick update through shared Callbacks pointer")
+	}
+}
+
+func TestNew_CreateErrorDestroysAndReturnsError(t *testing.T) {
+	wantErr := errors.New("platform init failed")
+	mock := &testPlatform{createErr: wantErr}
+	stubNewPlatformTray(t, mock)
+
+	tray, err := New(&Options{ID: "failing-app"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("New error = %v, want %v", err, wantErr)
+	}
+	if tray != nil {
+		t.Errorf("New returned non-nil tray on error: %v", tray)
+	}
+	if !mock.destroyed {
+		t.Error("platform.Destroy should be called when Create fails")
+	}
+}
+
+func TestNew_ExecutableErrorFallsBackToDefaultID(t *testing.T) {
+	mock := &testPlatform{}
+	stubNewPlatformTray(t, mock)
+	stubExecutablePath(t, "", errors.New("executable unavailable"))
+
+	if _, err := New(&Options{}); err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+	if mock.externalIDAtCreate != defaultTrayID {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, defaultTrayID)
+	}
+}
+
+func TestTrayIDFromExecutable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		exe  string
+		want string
+	}{
+		{name: "empty", exe: "", want: defaultTrayID},
+		{name: "dot", exe: ".", want: defaultTrayID},
+		{name: "root separator", exe: string(filepath.Separator), want: defaultTrayID},
+		{name: "dotfile only", exe: filepath.Join("dir", ".hidden"), want: defaultTrayID},
+		{name: "plain binary", exe: filepath.Join("usr", "bin", "my-app"), want: "my-app"},
+		{name: "binary with exe extension", exe: filepath.Join("app", "MyApp.exe"), want: "MyApp"},
+		{name: "binary with multiple dots", exe: filepath.Join("app", "my.app.bin"), want: "my.app"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := trayIDFromExecutable(tc.exe); got != tc.want {
+				t.Errorf("trayIDFromExecutable(%q) = %q, want %q", tc.exe, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSystemTray_SetAppIcon(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+	if got := tray.SetAppIcon("com.example.app"); got != tray {
+		t.Error("SetAppIcon should return the tray for chaining")
+	}
+	if tray.impl.AppIcon != "com.example.app" {
+		t.Errorf("AppIcon = %q, want com.example.app", tray.impl.AppIcon)
 	}
 }

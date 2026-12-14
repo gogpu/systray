@@ -4,7 +4,7 @@ Thank you for your interest in contributing to gogpu/systray! This document cove
 
 ## Prerequisites
 
-- **Go 1.25+** ([download](https://go.dev/dl/))
+- **Go 1.27+** ([download](https://go.dev/dl/))
 - **golangci-lint** (`go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest`)
 - Platform SDK for the target OS (see [Platform Testing](#platform-testing) below)
 
@@ -60,6 +60,12 @@ feat: add SVG icon support
 fix(linux): handle missing SNI host gracefully
 docs: update notification examples
 ```
+
+### Changelog
+
+Don't edit `CHANGELOG.md` in your PR. The maintainer writes the entry under `[Unreleased]` with your credit —
+`(#123, by @you)` — as a separate commit or at release preparation, so entries are written once, in one voice, and
+no two PRs conflict on the same section. Put the user-visible summary in your PR description instead.
 
 ## Platform Testing
 
