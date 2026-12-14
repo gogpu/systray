@@ -1086,38 +1086,47 @@ func (t *darwinTray) applyItemUpdate(item menuItemSnapshot) {
 // NSUserNotification was deprecated in macOS 10.14 in favor of UNUserNotification,
 // but remains functional through at least macOS 14. A future version may migrate
 // to UNUserNotificationCenter.
+//
+// The AppKit work runs on the main thread through runOnMain. A call from a
+// non-main goroutine before Create has no target to dispatch to and is
+// dropped, returning nil.
 func (t *darwinTray) ShowNotification(title, message string) error {
-	initDarwinSels()
-	initDarwinClasses()
+	var ret error
+	t.runOnMain(func() {
+		initDarwinSels()
+		initDarwinClasses()
 
-	// Create NSUserNotification.
-	notification := darwinClasses.NSUserNotification.Send(darwinSels.alloc)
-	notification = notification.Send(darwinSels.init)
-	if notification.IsNil() {
-		return errors.New("darwin: failed to create NSUserNotification")
-	}
+		// Create NSUserNotification.
+		notification := darwinClasses.NSUserNotification.Send(darwinSels.alloc)
+		notification = notification.Send(darwinSels.init)
+		if notification.IsNil() {
+			ret = errors.New("darwin: failed to create NSUserNotification")
+			return
+		}
 
-	// Set title.
-	nsTitle := darwin.NewNSString(title)
-	if !nsTitle.IsNil() {
-		notification.SendPtr(darwinSels.setTitle, nsTitle.Ptr())
-	}
+		// Set title.
+		nsTitle := darwin.NewNSString(title)
+		if !nsTitle.IsNil() {
+			notification.SendPtr(darwinSels.setTitle, nsTitle.Ptr())
+		}
 
-	// Set informative text (body).
-	nsMessage := darwin.NewNSString(message)
-	if !nsMessage.IsNil() {
-		notification.SendPtr(darwinSels.setInformativeText, nsMessage.Ptr())
-	}
+		// Set informative text (body).
+		nsMessage := darwin.NewNSString(message)
+		if !nsMessage.IsNil() {
+			notification.SendPtr(darwinSels.setInformativeText, nsMessage.Ptr())
+		}
 
-	// Deliver via the default notification center.
-	center := darwinClasses.NSUserNotificationCenter.Send(darwinSels.defaultUserNotificationCenter)
-	if center.IsNil() {
-		return errors.New("darwin: failed to get NSUserNotificationCenter")
-	}
+		// Deliver via the default notification center.
+		center := darwinClasses.NSUserNotificationCenter.Send(darwinSels.defaultUserNotificationCenter)
+		if center.IsNil() {
+			ret = errors.New("darwin: failed to get NSUserNotificationCenter")
+			return
+		}
 
-	center.SendPtr(darwinSels.deliverNotification, notification.Ptr())
+		center.SendPtr(darwinSels.deliverNotification, notification.Ptr())
+	})
 
-	return nil
+	return ret
 }
 
 // Show makes the tray icon visible. The status item is visible immediately
@@ -1133,33 +1142,45 @@ func (t *darwinTray) Show() error {
 		return errors.New("darwin: tray not created")
 	}
 
-	t.statusItem = t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
-	if t.statusItem.IsNil() {
-		return errors.New("darwin: failed to re-create NSStatusItem")
-	}
-
-	t.btn = t.statusItem.Send(darwinSels.button)
-
-	// Restore icon if we had one.
-	if len(t.iconData) > 0 {
-		if err := t.SetIcon(t.iconData); err != nil {
-			slog.Warn("darwin: failed to restore icon after Show", "err", err)
+	var ret error
+	t.runOnMain(func() {
+		if !t.statusItem.IsNil() {
+			return // became visible while the op was queued
 		}
-	}
+		if t.statusBar.IsNil() {
+			ret = errors.New("darwin: tray not created")
+			return
+		}
 
-	// Restore menu if we had one.
-	if nsMenu := t.currentMenu(); !nsMenu.IsNil() {
-		t.statusItem.SendPtr(darwinSels.setMenu, nsMenu.Ptr())
-	}
+		t.statusItem = t.statusBar.SendDouble(darwinSels.statusItemWithLen, nsVariableStatusItemLength)
+		if t.statusItem.IsNil() {
+			ret = errors.New("darwin: failed to re-create NSStatusItem")
+			return
+		}
 
-	// Restore target/action for click handling.
-	if !t.target.IsNil() && !t.btn.IsNil() {
-		t.btn.SendPtr(darwinSels.setTarget, t.target.Ptr())
-		trayClickedSel := darwin.RegisterSelector("trayClicked:")
-		t.btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
-	}
+		t.btn = t.statusItem.Send(darwinSels.button)
 
-	return nil
+		// Restore icon if we had one.
+		if len(t.iconData) > 0 {
+			if err := t.SetIcon(t.iconData); err != nil {
+				slog.Warn("darwin: failed to restore icon after Show", "err", err)
+			}
+		}
+
+		// Restore menu if we had one.
+		if nsMenu := t.currentMenu(); !nsMenu.IsNil() {
+			t.statusItem.SendPtr(darwinSels.setMenu, nsMenu.Ptr())
+		}
+
+		// Restore target/action for click handling.
+		if !t.target.IsNil() && !t.btn.IsNil() {
+			t.btn.SendPtr(darwinSels.setTarget, t.target.Ptr())
+			trayClickedSel := darwin.RegisterSelector("trayClicked:")
+			t.btn.SendPtr(darwinSels.setAction, uintptr(trayClickedSel))
+		}
+	})
+
+	return ret
 }
 
 // Hide removes the status item from the menu bar without destroying the tray.
@@ -1169,10 +1190,16 @@ func (t *darwinTray) Hide() error {
 		return nil
 	}
 
-	// [statusBar removeStatusItem:statusItem]
-	t.statusBar.SendPtr(darwinSels.removeStatusItem, t.statusItem.Ptr())
-	t.statusItem = 0
-	t.btn = 0
+	t.runOnMain(func() {
+		if t.statusBar.IsNil() || t.statusItem.IsNil() {
+			return // already hidden
+		}
+
+		// [statusBar removeStatusItem:statusItem]
+		t.statusBar.SendPtr(darwinSels.removeStatusItem, t.statusItem.Ptr())
+		t.statusItem = 0
+		t.btn = 0
+	})
 
 	return nil
 }
