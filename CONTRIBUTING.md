@@ -61,6 +61,12 @@ fix(linux): handle missing SNI host gracefully
 docs: update notification examples
 ```
 
+### Changelog
+
+Don't edit `CHANGELOG.md` in your PR. The maintainer writes the entry under `[Unreleased]` with your credit —
+`(#123, by @you)` — as a separate commit or at release preparation, so entries are written once, in one voice, and
+no two PRs conflict on the same section. Put the user-visible summary in your PR description instead.
+
 ## Platform Testing
 
 Each platform backend lives in `internal/platform_<os>.go` with build constraints. Testing on your native OS is the most valuable contribution.
