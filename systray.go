@@ -126,6 +126,15 @@ func (t *SystemTray) SetAppName(name string) *SystemTray {
 	return t
 }
 
+// SetAppIcon sets the icon shown in notifications on Linux: an icon theme name
+// or a file path, passed to the notification server as app_icon. An empty
+// string shows no icon (the default). On Windows and macOS, notifications show
+// the application icon.
+func (t *SystemTray) SetAppIcon(icon string) *SystemTray {
+	t.impl.SetAppIcon(icon)
+	return t
+}
+
 // SetTooltip sets the hover tooltip text.
 func (t *SystemTray) SetTooltip(text string) *SystemTray {
 	_ = t.impl.SetTooltip(text)

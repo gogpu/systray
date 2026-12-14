@@ -667,3 +667,15 @@ func TestTrayIDFromExecutable(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemTray_SetAppIcon(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+	if got := tray.SetAppIcon("com.example.app"); got != tray {
+		t.Error("SetAppIcon should return the tray for chaining")
+	}
+	if tray.impl.AppIcon != "com.example.app" {
+		t.Errorf("AppIcon = %q, want com.example.app", tray.impl.AppIcon)
+	}
+}
