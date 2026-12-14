@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Linux: a StatusNotifierWatcher starting after the application left the tray unregistered.** The watcher signals are now subscribed before the first registration, so a watcher that appears late is still noticed and the icon registers. By @miantiao-me. ([#65](https://github.com/gogpu/systray/pull/65))
 - **Linux: clearing a menu item's icon left the old icon in place.** The removal is now announced in the `removed` list of `ItemsPropertiesUpdated`, and only when the item actually had an icon. By @miantiao-me. ([#67](https://github.com/gogpu/systray/pull/67))
 - **A failed platform initialization now releases what was already created.** `Destroy` runs on a failed `Create`, and the closed Linux connection is cleared so setters after a successful `Create` and `Remove` no longer panic. By @miantiao-me. ([#66](https://github.com/gogpu/systray/pull/66))
+- **Linux: submenus could open blank on hosts that cache the first layout.** `AboutToShow` always answered "nothing changed", so a host that fetched the shallow initial layout never re-fetched a submenu (i3bar and cinnamon with default settings both show it). It now reports a submenu's layout as stale once per menu revision change, and `AboutToShowGroup` lists the stale submenus. ([#48](https://github.com/gogpu/systray/issues/48), [#74](https://github.com/gogpu/systray/pull/74))
 
 ## [0.3.0] - 2026-08-30
 
