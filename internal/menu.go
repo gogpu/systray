@@ -207,7 +207,7 @@ func (item *MenuItem) SetOnClick(fn func()) {
 
 // InvokeClick runs the item's click path synchronously on the caller's goroutine.
 // It toggles checkbox items. For radio items, it checks the item and unchecks all
-// other items in the same group. If Onclick is set, it is invoked.
+// other items in the same group. If OnClick is set, it is invoked.
 // Safe for concurrent use from any goroutine.
 func (item *MenuItem) InvokeClick() {
 	item.checkboxToggle()
