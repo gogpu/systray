@@ -1043,12 +1043,12 @@ func isMainThread() bool {
 // runOnMain runs op on the main thread and returns once it has run or been
 // dropped. A call made on the main thread itself runs op inline, unless the
 // tray is already destroyed or the ops queue is closed. A call from another
-// goroutine waits until op runs on the main thread — or is dropped by
-// Destroy — so a call from another goroutine before Run() blocks until the
-// run loop is running (also true of updateItem). A call before Create, or
-// after Destroy, is dropped. Results written inside op are safe to read
-// after runOnMain returns: the op's done channel closes after op returns,
-// which orders the writes for the waiting caller.
+// goroutine waits until op runs on the main thread — or is dropped when
+// Destroy closes the queue — so a call from another goroutine before Run()
+// blocks until the run loop is running (also true of updateItem). A call
+// before Create, or after Destroy, is dropped. Results written inside op
+// are safe to read after runOnMain returns: the op's done channel closes
+// after op returns, which orders the writes for the waiting caller.
 func (t *darwinTray) runOnMain(op func()) {
 	if isMainThread() {
 		t.uiMu.Lock()
@@ -1071,8 +1071,9 @@ func (t *darwinTray) runOnMain(op func()) {
 // and returns its done channel. ok is false when the op was dropped without
 // being queued: there is no click target to dispatch to (before Create), or
 // the queue is already closed (after Destroy). The dispatch runs inside
-// pendingOps.push under the queue lock, so close cannot release the target
-// between the closed check and the message.
+// pendingOps.push under the queue lock, so close cannot run between the
+// closed check and the message — and the target outlives every accepted
+// dispatch, since it is released by the cleanup a later drain runs.
 func (t *darwinTray) postToMain(op func()) (done <-chan struct{}, ok bool) {
 	t.uiMu.Lock()
 	target := t.target
@@ -1084,9 +1085,11 @@ func (t *darwinTray) postToMain(op func()) (done <-chan struct{}, ok bool) {
 }
 
 // dispatchDrainUpdates sends drainUpdates: to the click target for the next
-// main-thread pass. It runs inside pendingOps.push under the queue lock.
-// pendingOps.close runs before the target is released, so a dispatch either
-// sees a live target or a closed queue — never a released one.
+// main-thread pass. It runs inside pendingOps.push and pendingOps.close
+// under the queue lock. The queue is closed before the target is released —
+// the release is the cleanup the close schedules for a later drain — so a
+// dispatch either sees a live target or a closed queue, never a released
+// one.
 func (t *darwinTray) dispatchDrainUpdates() {
 	t.uiMu.Lock()
 	target := t.target
@@ -1102,8 +1105,9 @@ func (t *darwinTray) dispatchDrainUpdates() {
 // main thread (via the drainUpdates: ObjC callback). Every updateItem and
 // runOnMain caller waits for its own queued work before returning — through
 // the op's done channel — so calls from one goroutine stay ordered and a
-// queued call is always applied before its caller returns. Destroy queues
-// destroyOnMainThread without waiting, so it never blocks.
+// queued call is always applied before its caller returns. Destroy stores
+// destroyOnMainThread as the queue's cleanup, which the drain runs after
+// the batch, so it never blocks.
 func (t *darwinTray) applyPendingUpdates() {
 	t.pendingOps.drain()
 }
@@ -1338,34 +1342,41 @@ func (t *darwinTray) Run() error {
 }
 
 // Destroy releases all resources associated with the tray icon.
-// Safe to call from any goroutine, and never blocks the caller: the cleanup
-// is queued on the main thread without waiting on its done channel, and the
-// dispatch itself uses waitUntilDone:NO. It is idempotent — repeated and
-// concurrent calls run the cleanup once, because the first destroy closes
-// the ops queue and drain drops the ops queued behind it. The AppKit
-// cleanup and the event-loop stop are executed on the main thread
-// (drainUpdates:), so the ordering is deterministic:
+// Safe to call from any goroutine, and never blocks the caller. The ops
+// queue is closed before Destroy returns: setters, Hide,
+// ShowNotification and item updates called afterwards are dropped, and
+// callers already waiting on queued ops are released. The AppKit cleanup
+// is still deferred to the main thread — scheduled once through the
+// queue's cleanup slot, dispatched under the queue lock with
+// waitUntilDone:NO, and never waited on — even when Destroy itself runs on
+// the main thread. It is idempotent: only the first close schedules the
+// cleanup. The AppKit cleanup and the event-loop stop are executed on the
+// main thread (drainUpdates:), so the ordering is deterministic:
 //
 //	final cleanup → [NSApp stop:] → wake event → [NSApp run] returns → Run() returns
 //
 // While the loop is running, the drain is serviced before the wake event it
-// posts, so cleanup always completes before Run() returns. Like the
-// setters, a call before Create or after the tray was destroyed is a no-op.
+// posts, so cleanup always completes before Run() returns. With no run loop
+// — before Run or after it exited — the cleanup runs the next time the loop
+// drains; if the loop has already exited for good it never runs, but the
+// tray work is still rejected. Like the setters, a call before Create is a
+// no-op.
 func (t *darwinTray) Destroy() {
-	// Deferred even on the main thread, and the caller never waits on done.
-	t.postToMain(t.destroyOnMainThread)
+	t.uiMu.Lock()
+	target := t.target
+	t.uiMu.Unlock()
+	if target.IsNil() {
+		return
+	}
+	t.pendingOps.close(t.destroyOnMainThread, t.dispatchDrainUpdates)
 }
 
 // destroyOnMainThread performs the actual AppKit cleanup.
-// MUST be called on the main thread.
+// MUST be called on the main thread. Destroy closed the ops queue before
+// scheduling this as the drain's cleanup, so nothing queued can run after
+// the release below; the drain runs this after dropping the rest of the
+// batch.
 func (t *darwinTray) destroyOnMainThread() {
-	// Close the queue first: pushes after this point are rejected, and drain
-	// drops the rest of the current batch, so nothing queued behind this op
-	// touches the released objects below. close() takes the queue lock
-	// before the target is released under uiMu, so a dispatch either saw a
-	// live target or a closed queue — never a released one.
-	t.pendingOps.close()
-
 	// Remove the status item from the menu bar.
 	t.uiMu.Lock()
 	statusItem := t.statusItem

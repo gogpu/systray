@@ -17,11 +17,13 @@ type queuedOp struct {
 // calling goroutines — push can never block. Once closed (the tray is being
 // destroyed), pushes are dropped and close closes the done of every queued
 // op without running it, so waiters return and nothing touches released
-// objects.
+// objects. The cleanup close is given runs on the next drain, after the
+// batch, so it is never dropped with the ops ahead of it.
 type opsQueue struct {
-	mu     sync.Mutex
-	ops    []queuedOp
-	closed bool
+	mu      sync.Mutex
+	ops     []queuedOp
+	closed  bool
+	cleanup func() // scheduled by close, run once by the next drain
 }
 
 func newOpsQueue() *opsQueue {
@@ -50,16 +52,19 @@ func (q *opsQueue) push(f func(), dispatch func()) (done <-chan struct{}, ok boo
 
 // drain runs every queued op in FIFO order and closes its done, defer-style
 // so a panicking op still closes it. Ops pushed while draining wait for the
-// next pass. Must be called on the platform's main thread.
+// next pass. Must be called on the platform's main thread. After the batch
+// it runs the cleanup close scheduled, if any.
 //
-// If close runs while a batch is being drained — destroyOnMainThread is
-// itself a queued op — the ops behind it in the batch are dropped: their
-// done is closed without running f, so waiters return and nothing touches
-// released objects.
+// If close runs while a batch is being drained, the ops behind it in the
+// batch are dropped: their done is closed without running f, so waiters
+// return and nothing touches released objects. A close that lands after
+// this drain's snapshot leaves its cleanup for the next drain.
 func (q *opsQueue) drain() {
 	q.mu.Lock()
 	ops := q.ops
 	q.ops = nil
+	cleanup := q.cleanup
+	q.cleanup = nil
 	q.mu.Unlock()
 
 	for _, op := range ops {
@@ -72,6 +77,10 @@ func (q *opsQueue) drain() {
 			op.f()
 		}()
 	}
+
+	if cleanup != nil {
+		cleanup()
+	}
 }
 
 // isClosed reports whether close has run.
@@ -82,14 +91,27 @@ func (q *opsQueue) isClosed() bool {
 }
 
 // close marks the queue closed and closes the done of every queued op
-// without running it, so callers waiting on a dropped op return.
-func (q *opsQueue) close() {
+// without running it, so callers waiting on a dropped op return. The first
+// call also stores cleanup for the next drain and calls dispatch — both
+// under the queue lock, like push, so dispatch cannot observe the queue as
+// closed and cleanup is scheduled at most once. It reports whether this
+// call did the closing.
+func (q *opsQueue) close(cleanup, dispatch func()) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+
+	if q.closed {
+		return false
+	}
 
 	q.closed = true
 	for _, op := range q.ops {
 		close(op.done)
 	}
 	q.ops = nil
+	q.cleanup = cleanup
+	if dispatch != nil {
+		dispatch()
+	}
+	return true
 }

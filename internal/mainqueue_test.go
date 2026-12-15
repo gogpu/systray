@@ -54,7 +54,7 @@ func TestOpsQueuePushNeverBlocks(t *testing.T) {
 
 func TestOpsQueueClosedPushDropped(t *testing.T) {
 	q := newOpsQueue()
-	q.close()
+	q.close(nil, nil)
 
 	ran := 0
 	dispatches := 0
@@ -84,7 +84,7 @@ func TestOpsQueueCloseDropsQueued(t *testing.T) {
 		t.Fatal("push dropped on an open queue")
 	}
 
-	q.close()
+	q.close(nil, nil)
 	// close must close the queued ops' done channels without running them,
 	// so a caller waiting on a dropped op returns.
 	for _, done := range []<-chan struct{}{done1, done2} {
@@ -122,8 +122,9 @@ func TestOpsQueueDispatchUnderLock(t *testing.T) {
 }
 
 // TestOpsQueueDrainDropsOpsAfterClose covers an op that closes the queue
-// mid-batch, like destroyOnMainThread: ops queued behind it in the same
-// drain must not run, and their callers must still be released.
+// mid-batch, like a Destroy landing while the main thread drains: ops
+// queued behind it in the same drain must not run, and their callers must
+// still be released.
 func TestOpsQueueDrainDropsOpsAfterClose(t *testing.T) {
 	q := newOpsQueue()
 
@@ -131,7 +132,7 @@ func TestOpsQueueDrainDropsOpsAfterClose(t *testing.T) {
 	done1, ok1 := q.push(func() { ran = append(ran, 1) }, func() {})
 	done2, ok2 := q.push(func() {
 		ran = append(ran, 2)
-		q.close()
+		q.close(nil, nil)
 	}, func() {})
 	done3, ok3 := q.push(func() { ran = append(ran, 3) }, func() {})
 	if !ok1 || !ok2 || !ok3 {
@@ -182,7 +183,7 @@ func TestOpsQueueDispatchNeverAfterClose(t *testing.T) {
 	}
 
 	close(start)
-	q.close()
+	q.close(nil, nil)
 	closed.Store(true)
 	wg.Wait()
 
@@ -216,7 +217,7 @@ func TestOpsQueueCloseReleasesWaiters(t *testing.T) {
 	}()
 
 	// Nobody drains: this is the state after the event loop has exited.
-	q.close()
+	q.close(nil, nil)
 
 	select {
 	case <-released:
@@ -277,5 +278,112 @@ func TestOpsQueueConcurrentPushDrain(t *testing.T) {
 				t.Errorf("worker %d op %d: got %d, want %d", w, i, results[w][i], want)
 			}
 		}
+	}
+}
+
+// TestOpsQueueCloseSchedulesCleanupOnce covers concurrent closes like
+// repeated Destroy calls: only the first stores the cleanup and dispatches,
+// the next drain runs it once, and later closes and drains leave it alone.
+func TestOpsQueueCloseSchedulesCleanupOnce(t *testing.T) {
+	q := newOpsQueue()
+
+	var cleanups, dispatches, firsts atomic.Int32
+	cleanup := func() { cleanups.Add(1) }
+	dispatch := func() { dispatches.Add(1) }
+
+	const callers = 8
+	var wg sync.WaitGroup
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if q.close(cleanup, dispatch) {
+				firsts.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if n := firsts.Load(); n != 1 {
+		t.Fatalf("close returned true %d times, want 1", n)
+	}
+	if n := dispatches.Load(); n != 1 {
+		t.Fatalf("dispatch called %d times, want 1", n)
+	}
+
+	q.drain()
+	if n := cleanups.Load(); n != 1 {
+		t.Fatalf("cleanup ran %d times after drain, want 1", n)
+	}
+	q.drain()
+	if n := cleanups.Load(); n != 1 {
+		t.Fatalf("cleanup ran %d times after a second drain, want 1", n)
+	}
+
+	if q.close(cleanup, dispatch) {
+		t.Error("close after the first returned true")
+	}
+	if n := dispatches.Load(); n != 1 {
+		t.Fatalf("dispatch called %d times after a later close, want 1", n)
+	}
+	q.drain()
+	if n := cleanups.Load(); n != 1 {
+		t.Fatalf("cleanup ran %d times after a later close and drain, want 1", n)
+	}
+}
+
+// TestOpsQueueCloseReleasesWaitersBeforeDrain covers a caller blocked on its
+// done channel when close lands with no drain running: close must release
+// it, and the queued op must not run on the next drain.
+func TestOpsQueueCloseReleasesWaitersBeforeDrain(t *testing.T) {
+	q := newOpsQueue()
+
+	var ran bool
+	waiter := make(chan bool, 1) // push accepted
+	go func() {
+		done, ok := q.push(func() { ran = true }, func() {})
+		if !ok {
+			waiter <- false
+			return
+		}
+		<-done
+		waiter <- true
+	}()
+
+	// Wait until the op is actually queued.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.mu.Lock()
+		n := len(q.ops)
+		q.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("op was not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	var cleanups atomic.Int32
+	if !q.close(func() { cleanups.Add(1) }, nil) {
+		t.Fatal("first close returned false")
+	}
+
+	select {
+	case ok := <-waiter:
+		if !ok {
+			t.Fatal("push rejected on an open queue")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("close did not release the waiter before any drain")
+	}
+
+	q.drain()
+	if ran {
+		t.Error("queued op ran on the drain after close")
+	}
+	if n := cleanups.Load(); n != 1 {
+		t.Fatalf("cleanup ran %d times, want 1", n)
 	}
 }

@@ -3,8 +3,10 @@
 package internal
 
 import (
+	"os"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/gogpu/systray/internal/darwin"
 )
@@ -419,10 +421,11 @@ func TestUpdateItem_OutsideTrackedMenus_IsNoop(t *testing.T) {
 }
 
 // TestDestroyIsIdempotent covers repeated and concurrent Destroy calls: the
-// cleanup must run once — the first destroy closes the ops queue and drain
-// drops the ops queued behind it — and ops pushed after the destroy ops must
-// not run against released objects. applyPendingUpdates plays the main
-// thread's drainUpdates: pass, since the test has no run loop.
+// first one closes the ops queue before returning — later pushes are
+// rejected and the cleanup is scheduled exactly once — and the drain runs
+// that cleanup after dropping the rest of the batch. applyPendingUpdates
+// plays the main thread's drainUpdates: pass, since the test has no run
+// loop.
 func TestDestroyIsIdempotent(t *testing.T) {
 	tray := newTestDarwinTray(t)
 
@@ -437,17 +440,30 @@ func TestDestroyIsIdempotent(t *testing.T) {
 	wg.Wait()
 	tray.Destroy() // a sequential repeat must also be a no-op
 
-	// An op queued behind the destroy ops is dropped by the drain's closed
-	// check rather than run against the released objects.
-	ran := false
-	if _, ok := tray.pendingOps.push(func() { ran = true }, func() {}); !ok {
-		t.Fatal("push after concurrent Destroy was rejected before drain")
+	// Destroy closed the queue before returning: pushes are rejected, and
+	// exactly one cleanup was scheduled for the drain.
+	if _, ok := tray.pendingOps.push(func() {}, func() {}); ok {
+		t.Error("push after Destroy was accepted")
+	}
+	tray.pendingOps.mu.Lock()
+	cleanup := tray.pendingOps.cleanup
+	tray.pendingOps.mu.Unlock()
+	if cleanup == nil {
+		t.Fatal("Destroy did not schedule the cleanup")
 	}
 
 	tray.applyPendingUpdates()
 
-	if ran {
-		t.Error("op queued behind Destroy ran")
+	// The drain ran the cleanup once and cleared the slot.
+	tray.pendingOps.mu.Lock()
+	cleanup = tray.pendingOps.cleanup
+	queued := len(tray.pendingOps.ops)
+	tray.pendingOps.mu.Unlock()
+	if cleanup != nil {
+		t.Error("cleanup still scheduled after the drain")
+	}
+	if queued != 0 {
+		t.Errorf("%d ops left in the queue after the drain", queued)
 	}
 	tray.uiMu.Lock()
 	target := tray.target
@@ -457,5 +473,168 @@ func TestDestroyIsIdempotent(t *testing.T) {
 	}
 	if !tray.pendingOps.isClosed() {
 		t.Error("ops queue not closed after Destroy")
+	}
+
+	// A further Destroy finds the released target and returns before
+	// touching the queue; the next drain has nothing left to run.
+	tray.Destroy()
+	tray.applyPendingUpdates()
+	tray.pendingOps.mu.Lock()
+	cleanup = tray.pendingOps.cleanup
+	tray.pendingOps.mu.Unlock()
+	if cleanup != nil {
+		t.Error("cleanup rescheduled by a repeated Destroy")
+	}
+}
+
+// mainThreadFuncs hands funcs to the process main thread. The package's
+// init locks the main goroutine to it, so TestMain serves them there while
+// m.Run executes the tests on another goroutine.
+var mainThreadFuncs = make(chan func())
+
+func TestMain(m *testing.M) {
+	exit := make(chan int)
+	go func() { exit <- m.Run() }()
+	for {
+		select {
+		case f := <-mainThreadFuncs:
+			f()
+		case code := <-exit:
+			os.Exit(code)
+		}
+	}
+}
+
+// onMainThread runs f on the process main thread and waits for it.
+func onMainThread(f func()) {
+	done := make(chan struct{})
+	mainThreadFuncs <- func() { defer close(done); f() }
+	<-done
+}
+
+// markTrayCreated gives the test tray a non-nil button so the setter
+// prechecks pass; the queued ops never run, so the handle is only read.
+func markTrayCreated(tray *darwinTray) {
+	tray.uiMu.Lock()
+	tray.btn = tray.target
+	tray.uiMu.Unlock()
+}
+
+// TestDestroyRejectsMainThreadSetter is the review regression: Destroy used
+// to queue the cleanup and return with the queue still open, so a setter on
+// the main thread ran inline before the drain. The close now happens inside
+// Destroy, so the setter is dropped even on the main thread.
+func TestDestroyRejectsMainThreadSetter(t *testing.T) {
+	tray := newTestDarwinTray(t)
+	markTrayCreated(tray)
+
+	var onMain, ran bool
+	var err error
+	onMainThread(func() {
+		onMain = isMainThread()
+		tray.Destroy()
+		tray.runOnMain(func() { ran = true })
+		err = tray.SetTooltip("after")
+	})
+
+	if !onMain {
+		t.Error("onMainThread did not run on the main thread")
+	}
+	if ran {
+		t.Error("runOnMain op ran after Destroy")
+	}
+	if err != nil {
+		t.Errorf("SetTooltip after Destroy: %v", err)
+	}
+	if !tray.pendingOps.isClosed() {
+		t.Error("ops queue not closed after Destroy")
+	}
+
+	// The drain still runs the scheduled cleanup on this pass.
+	tray.applyPendingUpdates()
+	tray.uiMu.Lock()
+	target := tray.target
+	tray.uiMu.Unlock()
+	if !target.IsNil() {
+		t.Error("Destroy did not release the click target")
+	}
+}
+
+// TestDestroyRejectsBackgroundSetterWithoutRunLoop covers the other review
+// case: with no run loop draining the queue, a setter after Remove used to
+// be accepted and block forever on its done channel. The close inside
+// Destroy rejects it before it is queued, so the call returns at once.
+func TestDestroyRejectsBackgroundSetterWithoutRunLoop(t *testing.T) {
+	tray := newTestDarwinTray(t)
+	markTrayCreated(tray)
+
+	tray.Destroy()
+
+	var ran bool
+	var err error
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		tray.runOnMain(func() { ran = true })
+		err = tray.SetTooltip("after")
+	}()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("setter after Destroy blocked")
+	}
+
+	if ran {
+		t.Error("runOnMain op ran after Destroy")
+	}
+	if err != nil {
+		t.Errorf("SetTooltip after Destroy: %v", err)
+	}
+	tray.pendingOps.mu.Lock()
+	queued := len(tray.pendingOps.ops)
+	tray.pendingOps.mu.Unlock()
+	if queued != 0 {
+		t.Errorf("%d ops queued after Destroy", queued)
+	}
+}
+
+// TestDestroyReleasesWaiters covers a caller already blocked on its done
+// channel when Destroy lands with no run loop: the close inside Destroy
+// releases it without any drain.
+func TestDestroyReleasesWaiters(t *testing.T) {
+	tray := newTestDarwinTray(t)
+
+	var ran bool
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		tray.runOnMain(func() { ran = true })
+	}()
+
+	// Wait until the op is actually queued behind the missing run loop.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		tray.pendingOps.mu.Lock()
+		n := len(tray.pendingOps.ops)
+		tray.pendingOps.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("runOnMain op was not queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	tray.Destroy()
+
+	select {
+	case <-finished:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Destroy did not release the queued waiter")
+	}
+	if ran {
+		t.Error("queued op ran without a drain")
 	}
 }
