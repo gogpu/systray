@@ -78,6 +78,7 @@ Three-layer pattern (Qt6 QPlatformSystemTrayIcon): public API → platform inter
 
 - Multiple independent tray icons per application (per-instance callback routing)
 - Context menus: items, checkboxes, radio groups, separators, submenus, icons
+- **Menu lifecycle hooks:** `SystemTray.OnMenuOpen()` runs before the top-level context menu opens (update items in place before display); `OnMenuClose()` runs after it closes
 - **Dynamic menu updates:** `MenuItem.SetLabel()`, `SetChecked()`, `SetDisabled()`, `SetIcon()`, `SetOnClick()` — in-place native updates on all platforms; `InvokeClick()` runs the click path. All exported methods are safe for concurrent use; callbacks run on the platform UI thread
 - OS-level notifications (balloon tips / notification center / D-Bus)
 - Dark mode auto-switching (Windows) + template icons (macOS)

@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-15
+
+### Added
+
+- **Menu lifecycle hooks: `OnMenuOpen` and `OnMenuClose`.** Callbacks on the tray that run when the top-level context menu is about to open — before it is shown, so the hook can update existing items in place — and after it closes. Hooks may call the item setters (`SetLabel`, `SetChecked`, `SetDisabled`, `SetIcon`, `SetOnClick`) and must not call `SetMenu`, `Remove` or `Run`; passing `nil` clears the hook. On Windows and macOS `OnMenuClose` runs before the clicked item's handler; on Linux it is driven by the root `Event(0, "closed")` notification, which some minimal panels do not emit. Submenus and trays with no attached menu do not trigger the hooks. By @miantiao-me. ([#76](https://github.com/gogpu/systray/pull/76))
+
 ## [0.4.0] - 2026-12-14
 
 ### Added
@@ -171,7 +177,8 @@ if err != nil {
 - Run() message loop for standalone usage
 - 72 tests, 84% public API coverage
 
-[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/gogpu/systray/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/gogpu/systray/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/gogpu/systray/compare/v0.2.8...v0.3.0
 [0.2.8]: https://github.com/gogpu/systray/compare/v0.2.7...v0.2.8

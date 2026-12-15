@@ -31,6 +31,7 @@
 - **Pure Go** — zero CGO on all platforms. Single binary, easy cross-compilation
 - **Multiple trays** — create as many tray icons as you need
 - **Context menus** — nested menus with checkboxes, radio groups, separators, icons, and submenus
+- **Menu lifecycle hooks** — callbacks before the context menu opens and after it closes
 - **Notifications** — balloon tips (Windows), notification center (macOS), D-Bus notifications (Linux)
 - **Dark mode** — automatic icon switching for light/dark themes (Windows)
 - **Template icons** — macOS-native monochrome icons that adapt to system theme
@@ -126,6 +127,8 @@ tray.SetMenu(menu *Menu)           // Attach context menu (nil removes it)
 tray.OnClick(fn func())            // Left click handler
 tray.OnDoubleClick(fn func())      // Double click handler
 tray.OnRightClick(fn func())       // Right click handler
+tray.OnMenuOpen(fn func())         // Called before the context menu opens
+tray.OnMenuClose(fn func())        // Called after the context menu closes
 
 // Notifications
 tray.ShowNotification(title, message string)  // OS-level notification
@@ -172,6 +175,20 @@ item.InvokeClick()             // Run the click path (checkbox/radio selection, 
 if check.IsChecked() { ... }   // Read current state
 if sub.IsDisabled() { ... }
 ```
+
+### Menu Lifecycle Hooks
+
+`OnMenuOpen` runs before the top-level context menu is shown, so the hook can update existing items in place before the user sees them. `OnMenuClose` runs after it closes. Submenus and trays with no attached menu do not trigger the hooks; passing `nil` clears one.
+
+```go
+tray.OnMenuOpen(func() {
+    status.SetLabel("Last checked: " + time.Now().Format("15:04"))
+}).OnMenuClose(func() {
+    fmt.Println("menu closed")
+})
+```
+
+Both run synchronously on the platform UI thread and must not block it. Hooks may call `SetLabel`, `SetChecked`, `SetDisabled`, `SetIcon` and `SetOnClick`; they must not call `SetMenu`, `Remove` or `Run`. On Windows and macOS `OnMenuClose` runs before the clicked item's handler; on Linux it is driven by the desktop environment's root `Event(0, "closed")` notification, which some minimal panels do not emit.
 
 ### Multiple Trays
 
