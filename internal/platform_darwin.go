@@ -818,6 +818,8 @@ func (t *darwinTray) menuWillOpen() {
 	if stuck != nil {
 		t.attachMenu(stuck)
 	}
+
+	t.callbacks.InvokeMenuOpen()
 }
 
 // menuDidClose publishes a rebuild that was queued while the menu was open.
@@ -850,6 +852,8 @@ func (t *darwinTray) menuDidClose(menu darwin.ID) {
 	if next != nil {
 		t.attachMenu(next)
 	}
+
+	t.callbacks.InvokeMenuClose()
 }
 
 // buildNSMenu recursively converts a Menu into an NSMenu, filling in the build
@@ -940,9 +944,9 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 			setTagSel := darwin.RegisterSelector("setTag:")
 			nsItem.SendInt(setTagSel, int64(snapshot.id))
 
-			// Set checked state for checkbox items.
+			// Set checked state for checkbox and radio items.
 			// NSControlStateValueOn = 1, NSControlStateValueOff = 0
-			if snapshot.itemType == MenuItemCheckbox && snapshot.checked {
+			if (snapshot.itemType == MenuItemCheckbox || snapshot.itemType == MenuItemRadio) && snapshot.checked {
 				nsItem.SendInt(darwinSels.setState, 1)
 			}
 
@@ -957,9 +961,7 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 			// Register Go callback and map item ID to NSMenuItem handle for
 			// UpdateItem lookup. itemWithTag: only searches the root menu, so
 			// items inside submenus must be resolved via this map.
-			if item.OnClick != nil {
-				build.actions[snapshot.id] = item.OnClick
-			}
+			build.actions[snapshot.id] = item.InvokeClick
 			build.items[snapshot.id] = nsItem
 
 			nsMenu.SendPtr(darwinSels.addItem, nsItem.Ptr())
@@ -1132,7 +1134,7 @@ func (t *darwinTray) applyItemUpdate(item menuItemSnapshot) {
 			nsItem.SendPtr(darwinSels.setTitle, nsTitle.Ptr())
 		}
 
-		if item.itemType == MenuItemCheckbox {
+		if item.itemType == MenuItemCheckbox || item.itemType == MenuItemRadio {
 			state := int64(0)
 			if item.checked {
 				state = 1

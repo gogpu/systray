@@ -4,7 +4,7 @@
 
 ## What is systray
 
-systray provides cross-platform system tray (notification area) functionality: icon, tooltip, context menus with submenus/checkboxes, and OS-level notifications. Uses native APIs on each platform via Pure Go FFI — no C compiler required.
+systray provides cross-platform system tray (notification area) functionality: icon, tooltip, context menus with submenus, checkboxes and radio groups, and OS-level notifications. Uses native APIs on each platform via Pure Go FFI — no C compiler required.
 
 Part of the [GoGPU ecosystem](https://github.com/gogpu) — but fully standalone, usable in any Go application.
 
@@ -18,7 +18,11 @@ import (
     "github.com/gogpu/systray"
 )
 
-tray := systray.New()
+tray, err := systray.New(nil)
+if err != nil {
+    fmt.Println("error:", err)
+    os.Exit(1)
+}
 
 menu := systray.NewMenu()
 hello := menu.Add("Hello", func() { fmt.Println("Hello!") })
@@ -43,7 +47,7 @@ if err := tray.Run(); err != nil {
 
 ```bash
 go build ./...                              # build
-go test ./...                               # test (86 tests)
+go test ./...                               # test
 golangci-lint run --timeout=5m              # lint
 cd examples/basic && go run .               # run example
 ```
@@ -73,20 +77,22 @@ Three-layer pattern (Qt6 QPlatformSystemTrayIcon): public API → platform inter
 ## Key Features
 
 - Multiple independent tray icons per application (per-instance callback routing)
-- Context menus: items, checkboxes, separators, submenus, icons
-- **Dynamic menu updates:** `MenuItem.SetLabel()`, `SetChecked()`, `SetDisabled()`, `SetIcon()` — in-place native updates on all platforms
+- Context menus: items, checkboxes, radio groups, separators, submenus, icons
+- **Menu lifecycle hooks:** `SystemTray.OnMenuOpen()` runs before the top-level context menu opens (update items in place before display); `OnMenuClose()` runs after it closes
+- **Dynamic menu updates:** `MenuItem.SetLabel()`, `SetChecked()`, `SetDisabled()`, `SetIcon()`, `SetOnClick()` — in-place native updates on all platforms; `InvokeClick()` runs the click path. All exported methods are safe for concurrent use; callbacks run on the platform UI thread
 - OS-level notifications (balloon tips / notification center / D-Bus)
 - Dark mode auto-switching (Windows) + template icons (macOS)
 - Click, double-click, right-click handlers
 
 ## Menu API
 
-`Menu.Add()`, `AddCheckbox()`, `AddSubmenu()`, `AddWithIcon()` return `*MenuItem` for dynamic updates. `AddSeparator()` returns `*Menu` for chaining.
+`Menu.Add()`, `AddCheckbox()`, `AddRadio()`, `AddSubmenu()`, `AddWithIcon()` return `*MenuItem` for dynamic updates. `AddSeparator()` returns `*Menu` for chaining.
 
 ```go
 menu := systray.NewMenu()
 status := menu.Add("Status: idle", nil)
 check := menu.AddCheckbox("Auto-refresh", true, nil)
+mode := menu.AddRadio("mode", "Dark", nil)
 menu.AddSeparator()
 sub := menu.AddSubmenu("Options", optionsMenu)
 menu.Add("Quit", quitFn)
@@ -94,6 +100,7 @@ menu.Add("Quit", quitFn)
 // Update at runtime:
 status.SetLabel("Status: running")
 check.SetChecked(false)
+mode.SetChecked(true)
 sub.SetDisabled(true)
 ```
 

@@ -22,6 +22,7 @@ type Tray struct {
 	TemplateIcon []byte
 	Tooltip      string
 	AppName      string
+	AppIcon      string
 	Menu         *Menu
 	Visible      bool
 }
@@ -75,6 +76,16 @@ func (t *Tray) SetAppName(name string) {
 	t.AppName = name
 	if setter, ok := t.Platform.(interface{ SetAppName(string) }); ok {
 		setter.SetAppName(name)
+	}
+}
+
+// SetAppIcon stores the icon shown in notifications on Linux (D-Bus
+// org.freedesktop.Notifications app_icon parameter: an icon theme name or a
+// file path). On Windows and macOS, notifications show the application icon.
+func (t *Tray) SetAppIcon(icon string) {
+	t.AppIcon = icon
+	if setter, ok := t.Platform.(interface{ SetAppIcon(string) }); ok {
+		setter.SetAppIcon(icon)
 	}
 }
 

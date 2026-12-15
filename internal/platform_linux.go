@@ -59,38 +59,62 @@ type dbusTooltip struct {
 // with AppIndicator, XFCE, Cinnamon, MATE, etc.) and replaces the legacy
 // XEmbed system tray.
 type linuxTray struct {
-	conn      *dbus.Conn
-	props     *prop.Properties
-	menuProps *prop.Properties
-	busName   string
-	trayID    TrayID
-	callbacks *Callbacks
+	conn       *dbus.Conn
+	props      *prop.Properties
+	menuProps  *prop.Properties
+	busName    string
+	externalID string
+	trayID     TrayID
+	callbacks  *Callbacks
 
-	menu       *Menu
-	menuItems  map[int32]*MenuItem // stable dbus id -> item for Event dispatch
-	itemIDs    map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
-	nextMenuID int32               // monotonic, never reset or reused (0 is the root)
-	menuRev    uint32              // layout revision for dbusmenu
+	menu         *Menu
+	menuItems    map[int32]*MenuItem // stable dbus id -> item for Event dispatch
+	itemIDs      map[uint32]int32    // MenuItem.ID() -> stable dbus menu item ID
+	itemHasIcon  map[int32]bool      // dbus menu item IDs that currently have icon-data set
+	layoutServed map[int32]uint32    // parent dbus id -> menuRev its children were last served at
+	nextMenuID   int32               // monotonic, never reset or reused (0 is the root)
+	menuRev      uint32              // layout revision for dbusmenu
 
 	iconPixmap []dbusPixmap // cached ARGB pixmap
 	tooltip    string
 	appName    string // app_name for D-Bus Notify (default: empty)
+	appIcon    string // app_icon for D-Bus Notify (default: empty — no icon)
 	status     string // "Active" or "Passive"
 
-	mu   sync.RWMutex
-	quit chan struct{}
+	mu sync.RWMutex
+	// dispatchMu serializes D-Bus menu lifecycle hooks and item clicks across
+	// godbus handler goroutines. It is never held by setters/updaters and is
+	// never acquired while holding mu, keeping lock order strictly
+	// dispatchMu -> mu.
+	dispatchMu sync.Mutex
+	quit       chan struct{}
 }
 
 // NewPlatformTray creates a Linux system tray implementation via D-Bus SNI.
 func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 	return &linuxTray{
-		callbacks:  callbacks,
-		menuItems:  make(map[int32]*MenuItem),
-		itemIDs:    make(map[uint32]int32),
-		nextMenuID: 1,
-		status:     sniStatusPassive,
-		quit:       make(chan struct{}),
+		callbacks:    callbacks,
+		menuItems:    make(map[int32]*MenuItem),
+		itemIDs:      make(map[uint32]int32),
+		itemHasIcon:  make(map[int32]bool),
+		layoutServed: make(map[int32]uint32),
+		nextMenuID:   1,
+		status:       sniStatusPassive,
+		quit:         make(chan struct{}),
 	}
+}
+
+// SetExternalID sets the StatusNotifierItem "Id" property exported by Create.
+// Must be called before Create; an empty ID falls back to the D-Bus bus name.
+func (t *linuxTray) SetExternalID(id string) {
+	t.externalID = id
+}
+
+func (t *linuxTray) sniID() string {
+	if t.externalID != "" {
+		return t.externalID
+	}
+	return t.busName
 }
 
 // Create connects to the session D-Bus, registers the SNI bus name, exports
@@ -126,7 +150,7 @@ func (t *linuxTray) Create() error {
 	sniProps, err := prop.Export(conn, sniPath, prop.Map{
 		sniInterface: {
 			"Category":      {Value: "ApplicationStatus", Writable: false, Emit: prop.EmitConst, Callback: nil},
-			"Id":            {Value: t.busName, Writable: false, Emit: prop.EmitConst, Callback: nil},
+			"Id":            {Value: t.sniID(), Writable: false, Emit: prop.EmitConst, Callback: nil},
 			"Title":         {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"Status":        {Value: sniStatusPassive, Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"IconName":      {Value: "", Writable: false, Emit: prop.EmitTrue, Callback: nil},
@@ -401,6 +425,18 @@ func (t *linuxTray) SetMenu(menu *Menu) error {
 			delete(t.itemIDs, itemID)
 		}
 	}
+	for id := range t.itemHasIcon {
+		if _, ok := t.menuItems[id]; !ok {
+			delete(t.itemHasIcon, id)
+		}
+	}
+	for id := range t.layoutServed {
+		if id != 0 {
+			if _, ok := t.menuItems[id]; !ok {
+				delete(t.layoutServed, id)
+			}
+		}
+	}
 	t.menuRev++
 	rev := t.menuRev
 	t.mu.Unlock()
@@ -441,6 +477,14 @@ func (t *linuxTray) registerMenuItemsSeen(items []*MenuItem, seen map[uint32]str
 		}
 		seen[itemID] = struct{}{}
 		t.menuItems[id] = item
+		if t.itemHasIcon == nil {
+			t.itemHasIcon = make(map[int32]bool)
+		}
+		if len(item.snapshot().icon) > 0 {
+			t.itemHasIcon[id] = true
+		} else {
+			delete(t.itemHasIcon, id)
+		}
 		if item.Type == MenuItemSubmenu && item.Submenu != nil {
 			t.registerMenuItemsSeen(item.Submenu.Items, seen)
 		}
@@ -460,22 +504,42 @@ func (t *linuxTray) UpdateItem(item *MenuItem) error {
 }
 
 func (t *linuxTray) updateItem(item menuItemSnapshot) error {
-	if t.conn == nil {
+	updated, removed, ok := t.buildItemUpdate(item)
+	if !ok || t.conn == nil {
 		return nil
 	}
 
-	t.mu.RLock()
+	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+}
+
+func (t *linuxTray) buildItemUpdate(item menuItemSnapshot) ([]menuItemProps, []menuItemRemovedProps, bool) {
+	t.mu.Lock()
 	menuID, ok := t.itemIDs[item.id]
 	if ok {
 		// The item's ID is permanent while it is in the menu, but it must
 		// still be part of the current menu for an in-place update to apply.
 		_, ok = t.menuItems[menuID]
 	}
-	t.mu.RUnlock()
 	if !ok {
-		return nil
+		t.mu.Unlock()
+		return nil, nil, false
 	}
+	hadIcon := t.itemHasIcon[menuID]
+	if len(item.icon) > 0 {
+		if t.itemHasIcon == nil {
+			t.itemHasIcon = make(map[int32]bool)
+		}
+		t.itemHasIcon[menuID] = true
+	} else if hadIcon {
+		delete(t.itemHasIcon, menuID)
+	}
+	t.mu.Unlock()
 
+	updated, removed := menuItemUpdatePayload(menuID, item, hadIcon)
+	return updated, removed, true
+}
+
+func menuItemUpdatePayload(menuID int32, item menuItemSnapshot, hadIcon bool) ([]menuItemProps, []menuItemRemovedProps) {
 	props := make(map[string]dbus.Variant)
 	props["label"] = dbus.MakeVariant(item.label)
 	if item.disabled {
@@ -483,26 +547,49 @@ func (t *linuxTray) updateItem(item menuItemSnapshot) error {
 	} else {
 		props["enabled"] = dbus.MakeVariant(true)
 	}
-	if item.itemType == MenuItemCheckbox {
+	if item.itemType == MenuItemCheckbox || item.itemType == MenuItemRadio {
 		if item.checked {
 			props["toggle-state"] = dbus.MakeVariant(int32(1))
 		} else {
 			props["toggle-state"] = dbus.MakeVariant(int32(0))
 		}
 	}
+	removed := []menuItemRemovedProps{}
 	if len(item.icon) > 0 {
 		props["icon-data"] = dbus.MakeVariant(item.icon)
+	} else if hadIcon {
+		removed = append(removed, menuItemRemovedProps{ID: menuID, Props: []string{"icon-data"}})
 	}
 
 	updated := []menuItemProps{{ID: menuID, Props: props}}
-	removed := []menuItemRemovedProps{}
 
-	return t.conn.Emit(menuPath, menuInterface+".ItemsPropertiesUpdated", updated, removed)
+	return updated, removed
 }
 
 // SetAppName sets the application name used in D-Bus Notify calls.
 func (t *linuxTray) SetAppName(name string) {
 	t.appName = name
+}
+
+// SetAppIcon sets the icon shown in D-Bus Notify calls: an icon theme name or
+// a file path, passed to the notification server as app_icon. Empty means no
+// icon.
+func (t *linuxTray) SetAppIcon(icon string) {
+	t.appIcon = icon
+}
+
+// notifyArgs builds the org.freedesktop.Notifications.Notify arguments.
+func (t *linuxTray) notifyArgs(title, message string) []interface{} {
+	return []interface{}{
+		t.appName,                 // app_name
+		uint32(0),                 // replaces_id
+		t.appIcon,                 // app_icon
+		title,                     // summary
+		message,                   // body
+		[]string{},                // actions
+		map[string]dbus.Variant{}, // hints
+		int32(-1),                 // expire_timeout (-1 = server default)
+	}
 }
 
 // ShowNotification displays a desktop notification via org.freedesktop.Notifications.
@@ -512,16 +599,7 @@ func (t *linuxTray) ShowNotification(title, message string) error {
 	}
 
 	obj := t.conn.Object(notifInterface, notifPath)
-	call := obj.Call(notifInterface+".Notify", 0,
-		t.appName,                 // app_name
-		uint32(0),                 // replaces_id
-		"",                        // app_icon (empty — no icon)
-		title,                     // summary
-		message,                   // body
-		[]string{},                // actions
-		map[string]dbus.Variant{}, // hints
-		int32(-1),                 // expire_timeout (-1 = server default)
-	)
+	call := obj.Call(notifInterface+".Notify", 0, t.notifyArgs(title, message)...)
 	if call.Err != nil {
 		return fmt.Errorf("notify: %w", call.Err)
 	}
@@ -690,11 +768,21 @@ type dbusMenuService struct {
 
 // GetLayout returns the menu tree starting from parentID.
 func (m *dbusMenuService) GetLayout(parentID int32, recursionDepth int32, propertyNames []string) (uint32, menuLayout, *dbus.Error) {
-	m.tray.mu.RLock()
-	defer m.tray.mu.RUnlock()
+	m.tray.mu.Lock()
+	defer m.tray.mu.Unlock()
 
 	rev := m.tray.menuRev
 	layout := m.buildLayout(parentID, recursionDepth, 0)
+
+	// Record that this parent's children were served at rev, so AboutToShow
+	// does not ask the host to fetch them again until the revision changes.
+	// recursionDepth 0 returns no children, so there is nothing served.
+	if recursionDepth != 0 {
+		if m.tray.layoutServed == nil {
+			m.tray.layoutServed = make(map[int32]uint32)
+		}
+		m.tray.layoutServed[parentID] = rev
+	}
 
 	return rev, layout, nil
 }
@@ -765,9 +853,13 @@ func (m *dbusMenuService) itemProperties(item menuItemSnapshot) map[string]dbus.
 	case MenuItemSeparator:
 		props["type"] = dbus.MakeVariant("separator")
 
-	case MenuItemCheckbox:
+	case MenuItemCheckbox, MenuItemRadio:
 		props["label"] = dbus.MakeVariant(item.label)
-		props["toggle-type"] = dbus.MakeVariant("checkmark")
+		toggleType := "checkmark"
+		if item.itemType == MenuItemRadio {
+			toggleType = "radio"
+		}
+		props["toggle-type"] = dbus.MakeVariant(toggleType)
 		if item.checked {
 			props["toggle-state"] = dbus.MakeVariant(int32(1))
 		} else {
@@ -826,9 +918,46 @@ func (m *dbusMenuService) GetGroupProperties(ids []int32, propertyNames []string
 	return result, nil
 }
 
-// Event handles a menu item activation event from the DE.
+// hasMenu reports whether a non-empty menu is currently attached.
+func (t *linuxTray) hasMenu() bool {
+	t.mu.RLock()
+	has := t.menu != nil && len(t.menu.Items) > 0
+	t.mu.RUnlock()
+	return has
+}
+
+// notifyMenuOpen invokes OnMenuOpen serialized with menu close/click dispatch
+// when a menu is attached. Caller must not hold t.mu.
+func (t *linuxTray) notifyMenuOpen() {
+	if !t.hasMenu() {
+		return
+	}
+	t.dispatchMu.Lock()
+	defer t.dispatchMu.Unlock()
+	t.callbacks.InvokeMenuOpen()
+}
+
+// notifyMenuClose invokes OnMenuClose serialized with menu open/click dispatch
+// when a menu is attached. Caller must not hold t.mu.
+func (t *linuxTray) notifyMenuClose() {
+	if !t.hasMenu() {
+		return
+	}
+	t.dispatchMu.Lock()
+	defer t.dispatchMu.Unlock()
+	t.callbacks.InvokeMenuClose()
+}
+
+// Event handles menu item activation and root menu close events from the DE.
 func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, timestamp uint32) *dbus.Error {
-	if eventID != "clicked" {
+	switch eventID {
+	case "closed":
+		if id == 0 {
+			m.tray.notifyMenuClose()
+		}
+		return nil
+	case "clicked":
+	default:
 		return nil
 	}
 
@@ -840,17 +969,44 @@ func (m *dbusMenuService) Event(id int32, eventID string, data dbus.Variant, tim
 		return nil
 	}
 
-	if item.OnClick != nil {
-		item.OnClick()
-	}
+	m.tray.dispatchMu.Lock()
+	defer m.tray.dispatchMu.Unlock()
+	item.InvokeClick()
 
 	return nil
 }
 
-// AboutToShow is called before a submenu is shown. Returns whether the
-// layout needs updating.
+// AboutToShow is called before a menu or submenu is shown. For the root menu
+// (id == 0), it invokes OnMenuOpen outside tray.mu before returning so hooks
+// can update existing menu items in place prior to display. Returns whether
+// the layout needs updating: true when the children were never served at the
+// current menu revision, so the host fetches GetLayout again.
 func (m *dbusMenuService) AboutToShow(id int32) (bool, *dbus.Error) {
-	return false, nil
+	if id == 0 {
+		m.tray.notifyMenuOpen()
+	}
+	return m.tray.markLayoutStale(id), nil
+}
+
+// markLayoutStale reports whether the submenu's layout is stale since it was
+// last served, and records the current revision as served. Non-submenu ids
+// have no layout to refresh and answer false.
+func (t *linuxTray) markLayoutStale(id int32) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if id != 0 {
+		item, ok := t.menuItems[id]
+		if !ok || item.Type != MenuItemSubmenu {
+			return false
+		}
+	}
+	if t.layoutServed == nil {
+		t.layoutServed = make(map[int32]uint32)
+	}
+	served, seen := t.layoutServed[id]
+	t.layoutServed[id] = t.menuRev
+	return !seen || served != t.menuRev
 }
 
 // EventGroup handles a batch of menu events.
@@ -867,10 +1023,30 @@ func (m *dbusMenuService) EventGroup(events []menuEvent) ([]int32, *dbus.Error) 
 	return idErrors, nil
 }
 
-// AboutToShowGroup handles a batch of AboutToShow calls.
+// AboutToShowGroup handles a batch of AboutToShow calls: it invokes OnMenuOpen
+// once if the root menu (id == 0) is present, and returns the ids whose layout
+// needs updating along with the ids that were not found.
 func (m *dbusMenuService) AboutToShowGroup(ids []int32) ([]int32, []int32, *dbus.Error) {
-	// No updates needed for any items.
-	return []int32{}, []int32{}, nil
+	updates := make([]int32, 0, len(ids))
+	idErrors := make([]int32, 0)
+	notifiedOpen := false
+	for _, id := range ids {
+		m.tray.mu.RLock()
+		item, ok := m.tray.menuItems[id]
+		m.tray.mu.RUnlock()
+		if id != 0 && (!ok || item.Type != MenuItemSubmenu) {
+			idErrors = append(idErrors, id)
+			continue
+		}
+		if id == 0 && !notifiedOpen {
+			m.tray.notifyMenuOpen()
+			notifiedOpen = true
+		}
+		if m.tray.markLayoutStale(id) {
+			updates = append(updates, id)
+		}
+	}
+	return updates, idErrors, nil
 }
 
 // --- PNG to ARGB conversion ---

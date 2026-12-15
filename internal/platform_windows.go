@@ -4,6 +4,7 @@ package internal
 
 import (
 	"fmt"
+	"hash/fnv"
 	"log/slog"
 	"sync"
 	"syscall"
@@ -85,6 +86,12 @@ const (
 const (
 	miimState  = 0x00000001
 	miimString = 0x00000040
+	miimFType  = 0x00000100
+)
+
+// Menu item fType flags.
+const (
+	mftRadioCheck = 0x00000200
 )
 
 // SetMenuItemInfoW fState flags.
@@ -249,13 +256,14 @@ var taskbarCreatedMsg uint32
 
 // win32Tray implements PlatformTray using Shell_NotifyIconW.
 type win32Tray struct {
-	hwnd     uintptr // message-only window for tray callbacks
-	uid      uint32  // icon ID passed to Shell_NotifyIconW
-	hicon    uintptr // current HICON handle
-	visible  bool    // whether icon has been added to tray
-	iconData []byte  // stored PNG for explorer crash recovery (light mode icon)
-	iconDark []byte  // dark mode icon PNG for automatic theme switching
-	tooltip  string  // stored tooltip for explorer crash recovery
+	hwnd       uintptr // message-only window for tray callbacks
+	uid        uint32  // icon ID passed to Shell_NotifyIconW
+	externalID string  // optional stable ID used to derive uid
+	hicon      uintptr // current HICON handle
+	visible    bool    // whether icon has been added to tray
+	iconData   []byte  // stored PNG for explorer crash recovery (light mode icon)
+	iconDark   []byte  // dark mode icon PNG for automatic theme switching
+	tooltip    string  // stored tooltip for explorer crash recovery
 
 	callbacks *Callbacks
 
@@ -290,6 +298,9 @@ type win32Tray struct {
 	hasPending     bool
 	pendingDestroy []uintptr // HMENUs freed once the in-flight popup returns
 	destroyed      bool      // the message window is gone; only free handles
+
+	// trackPopup overrides the native TrackPopupMenu call in tests.
+	trackPopup func(hmenu uintptr) uint32
 }
 
 // menuItemMap is the state of one built HMENU. A value is replaced as a whole
@@ -317,6 +328,21 @@ func destroyMenu(hmenu uintptr) {
 	}
 }
 
+// SetExternalID sets a stable identifier used by Create to derive the Win32
+// NOTIFYICONDATA.uID. Must be called before Create.
+func (t *win32Tray) SetExternalID(id string) {
+	t.externalID = id
+}
+
+// trayUIDFromID derives a deterministic non-zero Win32 tray uID from a stable
+// string identifier. Setting the high bit keeps hashed IDs disjoint from the
+// sequential NewTrayID() counter.
+func trayUIDFromID(id string) uint32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(id))
+	return h.Sum32() | 0x80000000
+}
+
 // Create initializes the Win32 tray: registers the window class (once),
 // creates a message-only window, and registers the TaskbarCreated message.
 func (t *win32Tray) Create() error {
@@ -333,8 +359,13 @@ func (t *win32Tray) Create() error {
 	}
 	t.hwnd = hwnd
 
-	// Generate a unique icon ID from the atomic counter.
-	t.uid = uint32(NewTrayID())
+	// Derive a deterministic icon ID when an external ID is provided,
+	// otherwise fall back to the per-process atomic counter.
+	if t.externalID != "" {
+		t.uid = trayUIDFromID(t.externalID)
+	} else {
+		t.uid = uint32(NewTrayID())
+	}
 
 	// Allow the TaskbarCreated message through UIPI for elevated processes.
 	if taskbarCreatedMsg != 0 {
@@ -982,7 +1013,7 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu, state *menuItemMap) 
 			state.pos[item.ID()] = uint32(pos)
 			pos++
 
-		default: // MenuItemNormal, MenuItemCheckbox
+		default: // MenuItemNormal, MenuItemCheckbox, MenuItemRadio
 			label, err := windows.UTF16PtrFromString(snapshot.label)
 			if err != nil {
 				return fmt.Errorf("utf16 menu label %q: %w", snapshot.label, err)
@@ -1003,6 +1034,15 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu, state *menuItemMap) 
 			)
 			if ret == 0 {
 				return fmt.Errorf("AppendMenuW item %q failed", snapshot.label)
+			}
+			if snapshot.itemType == MenuItemRadio {
+				mii := menuItemInfoW{
+					cbSize: uint32(unsafe.Sizeof(menuItemInfoW{})),
+					fMask:  miimFType,
+					fType:  mftRadioCheck,
+				}
+				// Best-effort radio bullet style; item remains functional as checked if unsupported.
+				_, _, _ = procSetMenuItemInfoW.Call(hmenu, uintptr(cmdID), 0, uintptr(unsafe.Pointer(&mii)))
 			}
 			state.owners[item.ID()] = hmenu
 			state.cmd[cmdID] = item
@@ -1238,6 +1278,32 @@ func (t *win32Tray) showContextMenu() {
 	t.popupHMenu = hmenu
 	t.menuMu.Unlock()
 
+	// Notify before displaying the popup so the hook can update existing menu
+	// items in place before the user sees them.
+	t.callbacks.InvokeMenuOpen()
+
+	var cmdID uint32
+	if t.trackPopup != nil {
+		cmdID = t.trackPopup(hmenu)
+	} else {
+		cmdID = t.trackPopupMenu(hmenu)
+	}
+
+	item := t.endPopup(cmdID, state)
+
+	// Notify after the popup closes and before the clicked item's action runs,
+	// matching AppKit's menuDidClose: -> action ordering on macOS.
+	t.callbacks.InvokeMenuClose()
+
+	// Dispatch outside the lock: the callback may call SetMenu/UpdateItem.
+	if item != nil {
+		item.InvokeClick()
+	}
+}
+
+// trackPopupMenu displays hmenu modally at the cursor position and returns the
+// selected command ID, or 0 if dismissed without a selection.
+func (t *win32Tray) trackPopupMenu(hmenu uintptr) uint32 {
 	// Get cursor position for menu placement.
 	var pt point
 	// GetCursorPos failure is non-fatal; menu appears at (0,0) as fallback.
@@ -1266,12 +1332,7 @@ func (t *win32Tray) showContextMenu() {
 	// Return value is non-fatal.
 	_, _, _ = procPostMessageW.Call(t.hwnd, wmNull, 0, 0)
 
-	item := t.endPopup(uint32(ret), state)
-
-	// Dispatch outside the lock: the callback may call SetMenu/UpdateItem.
-	if item != nil && item.OnClick != nil {
-		item.OnClick()
-	}
+	return uint32(ret)
 }
 
 // endPopup closes the popup snapshot taken by showContextMenu and returns the

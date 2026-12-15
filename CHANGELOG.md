@@ -5,7 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.4.1] - 2026-12-15
+
+### Added
+
+- **Menu lifecycle hooks: `OnMenuOpen` and `OnMenuClose`.** Callbacks on the tray that run when the top-level context menu is about to open — before it is shown, so the hook can update existing items in place — and after it closes. Hooks may call the item setters (`SetLabel`, `SetChecked`, `SetDisabled`, `SetIcon`, `SetOnClick`) and must not call `SetMenu`, `Remove` or `Run`; passing `nil` clears the hook. On Windows and macOS `OnMenuClose` runs before the clicked item's handler; on Linux it is driven by the root `Event(0, "closed")` notification, which some minimal panels do not emit. Submenus and trays with no attached menu do not trigger the hooks. By @miantiao-me. ([#76](https://github.com/gogpu/systray/pull/76))
+
+## [0.4.0] - 2026-12-14
+
+### Added
+
+- **`MenuItem.SetOnClick` and `MenuItem.InvokeClick`.** Replace an item's click handler at any time without rebuilding the menu; a click already dispatched may still run the previous handler. `InvokeClick` runs the click path synchronously on the caller's goroutine. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use, and callbacks run synchronously on the platform UI thread and must not block it. By @miantiao-me. ([#68](https://github.com/gogpu/systray/pull/68))
+- **`SetAppIcon()`** — sets the `app_icon` sent with Linux D-Bus notifications: an icon theme name or a file path. Previously hardcoded as an empty string (no icon). An empty value keeps today's behaviour. ([#38](https://github.com/gogpu/systray/issues/38))
+- **Radio menu items: `Menu.AddRadio(group, label, onClick)`.** Items in a named group render as native radio items: clicking one checks it, unchecks its group mates, and runs its handler. `SetChecked(true)` applies the same selection from code, and `InvokeClick` follows the click path. Windows, macOS and Linux. By @miantiao-me. ([#69](https://github.com/gogpu/systray/pull/69))
+
+### Changed
+
+- **Requires Go 1.27 or newer (was Go 1.25).** Go 1.25 is out of support since 1.27 shipped, 1.26 leaves the support window when 1.28 ships (~Feb 2027), and one supported version keeps the CI matrix honest. The root and tools modules declare `go 1.27.0`, and CI runs on 1.27.
+- **`New` takes `*Options` and returns `(*SystemTray, error)`.** Passing `nil` uses the defaults. The error is the platform initialization failure, which was previously swallowed and returned a broken tray. `Options.ID` sets a stable tray identifier: the StatusNotifierItem `Id` on Linux, the basis for the `uID` on Windows, ignored on macOS; empty defaults to the executable's base name. Breaking: `systray.New()` becomes `systray.New(nil)`. By @miantiao-me. ([#70](https://github.com/gogpu/systray/pull/70))
+- **deps:** goffi v0.6.3 → v0.6.9 — Go 1.27 floor; System V variadic AL fix (float and double variadic arguments to variadic C callees such as objc_msgSend); type-descriptor validation; arm64 struct layout and fakecgo spill-slot fixes.
+- **deps:** godbus v5.2.2 → v5.2.4, x/sys v0.47.0 → v0.51.0.
 
 ### Fixed
 
@@ -13,6 +32,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Go memory handed to native code as `uintptr` is now kept alive and in place.** A `uintptr` holding a Go address is invisible to the GC and the stack copier; only a conversion written directly in a `syscall` / `x/sys/windows` `Call` argument list is protected. Windows: `MENUITEMINFOW.dwTypeData` (read by `SetMenuItemInfoW` through the struct) is now a typed pointer, so the menu label can no longer be collected during the call. macOS: the class name and method type encoding (`objc_allocateClassPair`, `class_addMethod`), the `NSString` UTF-8 bytes and the `NSData` source bytes are pinned with `runtime.Pinner` for the call, since goffi argument slots and the `msgSend` wrapper carry them as plain `uintptr`. A source-level guard test (`TestFFIPointersArePinned`) fails on any new unpinned case.
 - **Windows: the tray tooltip now shows on hover.** With `NOTIFYICON_VERSION_4` the shell shows the standard tooltip only when `NIF_SHOWTIP` is set, and the tray never set it. By @AndyM1H. ([#47](https://github.com/gogpu/systray/pull/47))
 - **Clicking a menu item could activate a different item's callback when `SetMenu` rebuilt the menu while it was open.** Every backend renumbered its native item IDs on each `SetMenu`, so a click resolved against the menu on screen was looked up in the replacement's map. Menu items now carry stable IDs, and a rebuild that arrives while a menu is displayed is queued and applied when the menu closes (Windows: when `TrackPopupMenu` returns; macOS: in `NSMenuDelegate`'s `menuDidClose:`). On macOS the click is resolved through the `NSMenuItem` AppKit sends, so it reaches the item of the menu it was tagged in even though `menuDidClose:` is delivered before the selected item's action. The displayed menu therefore keeps dispatching its own items for the whole interaction, and a stale ID can only ever resolve to the same item or to nothing — never to a different one. A `SetLabel`/`SetChecked`/`SetDisabled` that arrives while a rebuild is queued is applied to that rebuild as well, and a queued `SetMenu(nil)` removes the menu instead of being dropped. On Windows this also removes the destroy-while-tracked undefined behavior and the unsynchronized menu-state access. ([#39](https://github.com/gogpu/systray/issues/39))
+- **Linux: a StatusNotifierWatcher starting after the application left the tray unregistered.** The watcher signals are now subscribed before the first registration, so a watcher that appears late is still noticed and the icon registers. By @miantiao-me. ([#65](https://github.com/gogpu/systray/pull/65))
+- **Linux: clearing a menu item's icon left the old icon in place.** The removal is now announced in the `removed` list of `ItemsPropertiesUpdated`, and only when the item actually had an icon. By @miantiao-me. ([#67](https://github.com/gogpu/systray/pull/67))
+- **A failed platform initialization now releases what was already created.** `Destroy` runs on a failed `Create`, and the closed Linux connection is cleared so setters after a successful `Create` and `Remove` no longer panic. By @miantiao-me. ([#66](https://github.com/gogpu/systray/pull/66))
+- **Linux: submenus could open blank on hosts that cache the first layout.** `AboutToShow` always answered "nothing changed", so a host that fetched the shallow initial layout never re-fetched a submenu (i3bar and cinnamon with default settings both show it). It now reports a submenu's layout as stale once per menu revision change, and `AboutToShowGroup` lists the stale submenus. ([#48](https://github.com/gogpu/systray/issues/48), [#74](https://github.com/gogpu/systray/pull/74))
+
+### Migration
+
+`New` takes `*Options` and returns an error. Pass `nil` for the defaults, or `&systray.Options{ID: "my-tray"}` for a stable tray ID:
+
+```go
+// before
+tray := systray.New()
+
+// after
+tray, err := systray.New(nil)
+if err != nil {
+    log.Fatal(err)
+}
+```
 
 ## [0.3.0] - 2026-08-30
 
@@ -140,7 +178,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Run() message loop for standalone usage
 - 72 tests, 84% public API coverage
 
-[Unreleased]: https://github.com/gogpu/systray/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/gogpu/systray/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/gogpu/systray/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/gogpu/systray/compare/v0.2.8...v0.3.0
 [0.2.8]: https://github.com/gogpu/systray/compare/v0.2.7...v0.2.8
 [0.2.7]: https://github.com/gogpu/systray/compare/v0.2.6...v0.2.7

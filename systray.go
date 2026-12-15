@@ -1,34 +1,96 @@
 package systray
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
+
 	"github.com/gogpu/systray/internal"
 )
 
-var newPlatformTray = internal.NewPlatformTray
+const defaultTrayID = "systray"
+
+var (
+	newPlatformTray = internal.NewPlatformTray
+	executablePath  = os.Executable
+)
 
 // TrayID uniquely identifies a system tray icon. Zero is invalid.
 type TrayID uint32
 
+// Options configures a SystemTray created by New.
+// Passing nil to New uses the zero-value Options.
+type Options struct {
+	// ID sets a stable application or tray identifier before platform creation.
+	//
+	// On Linux, ID is exported as the constant StatusNotifierItem "Id" D-Bus
+	// property so desktop panels can remember icon visibility across restarts.
+	// On Windows, ID is hashed to derive a deterministic NOTIFYICONDATA.uID
+	// instead of a per-process sequential counter.
+	// On macOS, NSStatusBar has no equivalent identifier and ID is ignored.
+	//
+	// When ID is empty (or opts is nil), New derives a default from the current
+	// executable's base name without its file extension, falling back to
+	// "systray" if the executable path cannot be determined.
+	ID string
+}
+
 // SystemTray represents a system tray icon with context menu.
-// Create with New(). All setter methods return *SystemTray for chaining.
+// Create with New. All setter methods return *SystemTray for chaining.
 type SystemTray struct {
 	impl *internal.Tray
 }
 
-// New creates a new system tray icon.
-func New() *SystemTray {
-	t := &SystemTray{}
-	t.impl = &internal.Tray{
-		ID: internal.NewTrayID(),
+// New creates and initializes a new system tray icon.
+// Pass nil for default options.
+//
+// If platform initialization fails, New releases any partially allocated
+// resources and returns the error.
+func New(opts *Options) (*SystemTray, error) {
+	var cfg Options
+	if opts != nil {
+		cfg = *opts
 	}
-	// Pass pointer to impl.Callbacks so platform sees updates from OnClick/OnDoubleClick/OnRightClick.
+
+	t := &SystemTray{
+		impl: &internal.Tray{
+			ID: internal.NewTrayID(),
+		},
+	}
+	// Pass pointer to impl.Callbacks so platform sees updates from fluent callback setters.
 	platform := newPlatformTray(&t.impl.Callbacks)
+	if setter, ok := platform.(interface{ SetExternalID(string) }); ok {
+		setter.SetExternalID(resolveTrayID(cfg.ID))
+	}
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
 		platform.Destroy()
-		return t
+		return nil, err
 	}
-	return t
+	return t, nil
+}
+
+func resolveTrayID(id string) string {
+	if id != "" {
+		return id
+	}
+	exe, err := executablePath()
+	if err != nil {
+		return defaultTrayID
+	}
+	return trayIDFromExecutable(exe)
+}
+
+func trayIDFromExecutable(exe string) string {
+	base := filepath.Base(exe)
+	if base == "." || base == string(filepath.Separator) {
+		return defaultTrayID
+	}
+	name := strings.TrimSuffix(base, filepath.Ext(base))
+	if name == "" {
+		return defaultTrayID
+	}
+	return name
 }
 
 // ID returns the unique identifier for this tray icon.
@@ -64,6 +126,15 @@ func (t *SystemTray) SetAppName(name string) *SystemTray {
 	return t
 }
 
+// SetAppIcon sets the icon shown in notifications on Linux: an icon theme name
+// or a file path, passed to the notification server as app_icon. An empty
+// string shows no icon (the default). On Windows and macOS, notifications show
+// the application icon.
+func (t *SystemTray) SetAppIcon(icon string) *SystemTray {
+	t.impl.SetAppIcon(icon)
+	return t
+}
+
 // SetTooltip sets the hover tooltip text.
 func (t *SystemTray) SetTooltip(text string) *SystemTray {
 	_ = t.impl.SetTooltip(text)
@@ -96,6 +167,58 @@ func (t *SystemTray) OnDoubleClick(fn func()) *SystemTray {
 // OnRightClick registers a right-click handler.
 func (t *SystemTray) OnRightClick(fn func()) *SystemTray {
 	t.impl.Callbacks.OnRightClick = fn
+	return t
+}
+
+// OnMenuOpen registers a callback invoked when the top-level context menu is
+// about to open. Pass nil to clear the handler. Submenus and trays with no
+// attached menu do not trigger this hook.
+//
+// Safe for concurrent use from any goroutine; an open event already being
+// dispatched on the platform UI thread may still invoke the previous handler.
+//
+// Execution contract:
+//   - Runs synchronously on the platform UI / event thread (Windows message
+//     loop, macOS main thread, Linux D-Bus service dispatch) and must not block
+//     it; offload long-running work to a separate goroutine. On Linux, menu
+//     lifecycle and click callbacks are serialized so they never overlap
+//     concurrently.
+//   - Platform timing: called before the menu is shown on all three platforms —
+//     just before TrackPopupMenu on Windows, from NSMenuDelegate menuWillOpen:
+//     on macOS, and from com.canonical.dbusmenu AboutToShow(0) (and
+//     AboutToShowGroup when 0 is present) on Linux.
+//   - Re-entrancy: hooks may update existing menu items in place via
+//     MenuItem.SetLabel, SetChecked, SetDisabled, SetIcon, and SetOnClick.
+//     Hooks must not call SetMenu, Remove, or Run.
+func (t *SystemTray) OnMenuOpen(fn func()) *SystemTray {
+	t.impl.Callbacks.SetOnMenuOpen(fn)
+	return t
+}
+
+// OnMenuClose registers a callback invoked when the top-level context menu
+// closes. Pass nil to clear the handler. Submenus and trays with no attached
+// menu do not trigger this hook.
+//
+// Safe for concurrent use from any goroutine; a close event already being
+// dispatched on the platform UI thread may still invoke the previous handler.
+//
+// Execution contract:
+//   - Runs synchronously on the platform UI / event thread (Windows message
+//     loop, macOS main thread, Linux D-Bus service dispatch) and must not block
+//     it; offload long-running work to a separate goroutine. On Linux, menu
+//     lifecycle and click callbacks are serialized so they never overlap
+//     concurrently.
+//   - Platform timing: called after the menu closes and before the selected
+//     item's click handler runs on Windows and macOS (matching AppKit's
+//     menuDidClose: -> action ordering). On Linux, it is driven by the
+//     com.canonical.dbusmenu root Event(0, "closed") (and EventGroup)
+//     notification from the desktop environment (some minimal panels may not
+//     emit it).
+//   - Re-entrancy: hooks may update existing menu items in place via
+//     MenuItem.SetLabel, SetChecked, SetDisabled, SetIcon, and SetOnClick.
+//     Hooks must not call SetMenu, Remove, or Run.
+func (t *SystemTray) OnMenuClose(fn func()) *SystemTray {
+	t.impl.Callbacks.SetOnMenuClose(fn)
 	return t
 }
 

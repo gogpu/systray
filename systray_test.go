@@ -2,6 +2,9 @@ package systray
 
 import (
 	"errors"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gogpu/systray/internal"
@@ -23,19 +26,27 @@ func newTestTray(t *testing.T) (*SystemTray, *testPlatform) {
 
 // testPlatform implements internal.PlatformTray and internal.MenuItemUpdater for testing.
 type testPlatform struct {
-	created         bool
-	createErr       error
-	icon            []byte
-	tooltip         string
-	menu            *internal.Menu
-	visible         bool
-	destroyed       bool
-	notifTitle      string
-	notifMsg        string
-	lastUpdatedItem *internal.MenuItem
+	created            bool
+	createErr          error
+	externalID         string
+	externalIDAtCreate string
+	callbacks          *internal.Callbacks
+	icon               []byte
+	tooltip            string
+	menu               *internal.Menu
+	visible            bool
+	destroyed          bool
+	notifTitle         string
+	notifMsg           string
+	lastUpdatedItem    *internal.MenuItem
 }
 
-func (m *testPlatform) Create() error                     { m.created = true; return m.createErr }
+func (m *testPlatform) SetExternalID(id string) { m.externalID = id }
+func (m *testPlatform) Create() error {
+	m.created = true
+	m.externalIDAtCreate = m.externalID
+	return m.createErr
+}
 func (m *testPlatform) SetIcon(png []byte) error          { m.icon = png; return nil }
 func (m *testPlatform) SetTooltip(text string) error      { m.tooltip = text; return nil }
 func (m *testPlatform) SetMenu(menu *internal.Menu) error { m.menu = menu; return nil }
@@ -414,7 +425,7 @@ func TestSystemTray_BuilderChaining_MinimalQuickStart(t *testing.T) {
 	t.Parallel()
 
 	// Replicate the quick start from doc.go:
-	//   tray := systray.New()
+	//   tray, err := systray.New(nil)
 	//   tray.SetIcon(iconPNG).SetTooltip("My App").SetMenu(menu).Show()
 	tray, mock := newTestTray(t)
 	menu := NewMenu()
@@ -533,10 +544,13 @@ func TestMenuItem_ID_Unique(t *testing.T) {
 	}
 }
 
+// --- New / Options tests ---
+
 func stubNewPlatformTray(t *testing.T, mock *testPlatform) {
 	t.Helper()
 	orig := newPlatformTray
-	newPlatformTray = func(*internal.Callbacks) internal.PlatformTray {
+	newPlatformTray = func(callbacks *internal.Callbacks) internal.PlatformTray {
+		mock.callbacks = callbacks
 		return mock
 	}
 	t.Cleanup(func() {
@@ -544,34 +558,235 @@ func stubNewPlatformTray(t *testing.T, mock *testPlatform) {
 	})
 }
 
-func TestNew_Success(t *testing.T) {
+func stubExecutablePath(t *testing.T, path string, err error) {
+	t.Helper()
+	orig := executablePath
+	executablePath = func() (string, error) {
+		return path, err
+	}
+	t.Cleanup(func() {
+		executablePath = orig
+	})
+}
+
+func TestNew_NilOptionsUsesExecutableDefaultID(t *testing.T) {
 	mock := &testPlatform{}
 	stubNewPlatformTray(t, mock)
+	stubExecutablePath(t, filepath.Join("usr", "local", "bin", "demo-app.exe"), nil)
 
-	tray := New()
+	tray, err := New(nil)
+	if err != nil {
+		t.Fatalf("New(nil) returned unexpected error: %v", err)
+	}
 	if tray == nil || tray.ID() == 0 {
-		t.Fatal("New() returned invalid tray")
+		t.Fatal("New(nil) returned invalid tray")
 	}
 	if !mock.created {
 		t.Error("platform.Create was not called")
 	}
 	if mock.destroyed {
-		t.Error("platform.Destroy should not be called when Create succeeds")
+		t.Error("platform.Destroy should not be called on success")
+	}
+	if mock.externalIDAtCreate != "demo-app" {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, "demo-app")
 	}
 }
 
-func TestNew_CreateFailureDestroysPlatform(t *testing.T) {
-	mock := &testPlatform{createErr: errors.New("create failed")}
+func TestNew_ExplicitIDAppliedBeforeCreate(t *testing.T) {
+	mock := &testPlatform{}
 	stubNewPlatformTray(t, mock)
 
-	tray := New()
-	if tray == nil {
-		t.Fatal("New() returned nil tray")
+	tray, err := New(&Options{ID: "com.example.demo"})
+	if err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
 	}
-	if !mock.created {
-		t.Error("platform.Create was not called")
+	if mock.externalIDAtCreate != "com.example.demo" {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, "com.example.demo")
+	}
+
+	// Fluent setters must update the shared Callbacks pointer held by platform.
+	updated := false
+	tray.OnClick(func() { updated = true })
+	mock.callbacks.OnClick()
+	if !updated {
+		t.Error("platform did not observe OnClick update through shared Callbacks pointer")
+	}
+
+	var opened, closed bool
+	tray.OnMenuOpen(func() { opened = true }).OnMenuClose(func() { closed = true })
+	mock.callbacks.InvokeMenuOpen()
+	mock.callbacks.InvokeMenuClose()
+	if !opened || !closed {
+		t.Errorf("platform menu lifecycle hooks via shared pointer: opened=%v closed=%v, want both true", opened, closed)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	// Default nil hooks are no-ops.
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+
+	var events []string
+	if got := tray.OnMenuOpen(func() { events = append(events, "open") }); got != tray {
+		t.Error("OnMenuOpen should return the same *SystemTray for chaining")
+	}
+	if got := tray.OnMenuClose(func() { events = append(events, "close") }); got != tray {
+		t.Error("OnMenuClose should return the same *SystemTray for chaining")
+	}
+
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if len(events) != 2 || events[0] != "open" || events[1] != "close" {
+		t.Fatalf("events = %v, want [open close]", events)
+	}
+
+	// Clearing with nil stops invocation.
+	tray.OnMenuOpen(nil).OnMenuClose(nil)
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if len(events) != 2 {
+		t.Fatalf("events after nil clear = %v, want no new calls", events)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose_ReplacesItselfWithoutDeadlock(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	var calls int
+	tray.OnMenuOpen(func() {
+		calls++
+		tray.OnMenuOpen(func() { calls += 10 })
+	})
+	tray.OnMenuClose(func() {
+		calls += 100
+		tray.OnMenuClose(nil)
+	})
+
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	tray.impl.Callbacks.InvokeMenuClose()
+
+	if calls != 111 {
+		t.Errorf("calls = %d, want 111", calls)
+	}
+}
+
+func TestSystemTray_OnMenuOpenClose_Concurrent(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+
+	var openCalls, closeCalls atomic.Int64
+	var wg sync.WaitGroup
+
+	for g := 0; g < 4; g++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if i%3 == 0 {
+					tray.OnMenuOpen(nil)
+					tray.OnMenuClose(nil)
+				} else {
+					tray.OnMenuOpen(func() { openCalls.Add(1) })
+					tray.OnMenuClose(func() { closeCalls.Add(1) })
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				tray.impl.Callbacks.InvokeMenuOpen()
+				tray.impl.Callbacks.InvokeMenuClose()
+			}
+		}()
+	}
+
+	wg.Wait()
+	// Reaching here under -race without a data race is the primary assertion;
+	// also verify the final state accepts a fresh callback cleanly.
+	var finalOpen, finalClose atomic.Bool
+	tray.OnMenuOpen(func() { finalOpen.Store(true) })
+	tray.OnMenuClose(func() { finalClose.Store(true) })
+	tray.impl.Callbacks.InvokeMenuOpen()
+	tray.impl.Callbacks.InvokeMenuClose()
+	if !finalOpen.Load() || !finalClose.Load() {
+		t.Errorf("final hooks failed: open=%v close=%v", finalOpen.Load(), finalClose.Load())
+	}
+}
+
+func TestNew_CreateErrorDestroysAndReturnsError(t *testing.T) {
+	wantErr := errors.New("platform init failed")
+	mock := &testPlatform{createErr: wantErr}
+	stubNewPlatformTray(t, mock)
+
+	tray, err := New(&Options{ID: "failing-app"})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("New error = %v, want %v", err, wantErr)
+	}
+	if tray != nil {
+		t.Errorf("New returned non-nil tray on error: %v", tray)
 	}
 	if !mock.destroyed {
 		t.Error("platform.Destroy should be called when Create fails")
+	}
+}
+
+func TestNew_ExecutableErrorFallsBackToDefaultID(t *testing.T) {
+	mock := &testPlatform{}
+	stubNewPlatformTray(t, mock)
+	stubExecutablePath(t, "", errors.New("executable unavailable"))
+
+	if _, err := New(&Options{}); err != nil {
+		t.Fatalf("New returned unexpected error: %v", err)
+	}
+	if mock.externalIDAtCreate != defaultTrayID {
+		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, defaultTrayID)
+	}
+}
+
+func TestTrayIDFromExecutable(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		exe  string
+		want string
+	}{
+		{name: "empty", exe: "", want: defaultTrayID},
+		{name: "dot", exe: ".", want: defaultTrayID},
+		{name: "root separator", exe: string(filepath.Separator), want: defaultTrayID},
+		{name: "dotfile only", exe: filepath.Join("dir", ".hidden"), want: defaultTrayID},
+		{name: "plain binary", exe: filepath.Join("usr", "bin", "my-app"), want: "my-app"},
+		{name: "binary with exe extension", exe: filepath.Join("app", "MyApp.exe"), want: "MyApp"},
+		{name: "binary with multiple dots", exe: filepath.Join("app", "my.app.bin"), want: "my.app"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := trayIDFromExecutable(tc.exe); got != tc.want {
+				t.Errorf("trayIDFromExecutable(%q) = %q, want %q", tc.exe, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSystemTray_SetAppIcon(t *testing.T) {
+	t.Parallel()
+
+	tray, _ := newTestTray(t)
+	if got := tray.SetAppIcon("com.example.app"); got != tray {
+		t.Error("SetAppIcon should return the tray for chaining")
+	}
+	if tray.impl.AppIcon != "com.example.app" {
+		t.Errorf("AppIcon = %q, want com.example.app", tray.impl.AppIcon)
 	}
 }

@@ -638,3 +638,67 @@ func TestDestroyReleasesWaiters(t *testing.T) {
 		t.Error("queued op ran without a drain")
 	}
 }
+
+// TestDarwinMenuOpenCloseHooks verifies that NSMenuDelegate menuWillOpen: and
+// menuDidClose: fire OnMenuOpen and OnMenuClose outside menuMu and in AppKit's
+// open -> close -> click order.
+func TestDarwinMenuOpenCloseHooks(t *testing.T) {
+	tray := newTestDarwinTray(t)
+
+	var callbacks Callbacks
+	tray.callbacks = &callbacks
+
+	var events []string
+	menu := NewMenu()
+	item := menu.Add("Action", func() { events = append(events, "click") })
+
+	build, err := tray.buildMenuTree(menu)
+	if err != nil {
+		t.Fatalf("build menu: %v", err)
+	}
+	tray.menuMu.Lock()
+	tray.adoptBuildLocked(build)
+	tray.menuMu.Unlock()
+
+	callbacks.SetOnMenuOpen(func() {
+		// Reading tray state through menuMu verifies the hook runs outside the lock.
+		if !tray.tracksItem(item.ID()) {
+			t.Error("item should be tracked when OnMenuOpen runs")
+		}
+		events = append(events, "open")
+	})
+	callbacks.SetOnMenuClose(func() {
+		if tray.currentMenu().IsNil() {
+			t.Error("current menu should remain reachable when OnMenuClose runs")
+		}
+		events = append(events, "close")
+	})
+
+	// Deliver delegate callbacks through ObjC selectors just as AppKit does.
+	tray.target.SendPtr(darwinSels.menuWillOpen, build.menu.Ptr())
+	tray.target.SendPtr(darwinSels.menuDidClose, build.menu.Ptr())
+	click(t, tray, build.items[item.ID()])
+
+	want := []string{"open", "close", "click"}
+	if len(events) != len(want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+	for i := range want {
+		if events[i] != want[i] {
+			t.Fatalf("events[%d] = %q, want %q (all: %v)", i, events[i], want[i], events)
+		}
+	}
+
+	// Clearing callbacks or having nil callbacks must be a no-op.
+	callbacks.SetOnMenuOpen(nil)
+	callbacks.SetOnMenuClose(nil)
+	tray.target.SendPtr(darwinSels.menuWillOpen, build.menu.Ptr())
+	tray.target.SendPtr(darwinSels.menuDidClose, build.menu.Ptr())
+	if len(events) != len(want) {
+		t.Fatalf("events after clearing hooks = %v, want %v", events, want)
+	}
+
+	tray.callbacks = nil
+	tray.target.SendPtr(darwinSels.menuWillOpen, build.menu.Ptr())
+	tray.target.SendPtr(darwinSels.menuDidClose, build.menu.Ptr())
+}

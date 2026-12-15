@@ -22,7 +22,11 @@ import (
 )
 
 func main() {
-	tray := systray.New()
+	tray, err := systray.New(nil)
+	if err != nil {
+		fmt.Println("New error:", err)
+		os.Exit(1)
+	}
 
 	// Build submenu with dynamic items.
 	sub := systray.NewMenu()

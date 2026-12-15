@@ -1,10 +1,9 @@
 module github.com/gogpu/systray
 
-go 1.25.0
+go 1.27.0
 
 require (
-	github.com/go-webgpu/goffi v0.6.3
-	golang.org/x/sys v0.47.0
+	github.com/go-webgpu/goffi v0.6.9
+	github.com/godbus/dbus/v5 v5.2.4
+	golang.org/x/sys v0.51.0
 )
-
-require github.com/godbus/dbus/v5 v5.2.2
