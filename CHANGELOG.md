@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **Checkbox menu items toggle on click.** Clicking a checkbox item now flips its checked state before the click handler runs, on Windows, macOS and Linux, including items with no click handler set. Apps that toggled the state themselves in the callback should drop that workaround. By @mattkasun. ([#46](https://github.com/gogpu/systray/pull/46), [#45](https://github.com/gogpu/systray/issues/45))
+- **deps:** goffi v0.6.9 → v0.6.10 — arm64 small composites aligned as each target's ABI requires, System V amd64 stack words kept across argument-block refills, and pooled by-reference struct copies on Windows amd64/arm64.
 
 ### Fixed
 
