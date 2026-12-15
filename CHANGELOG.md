@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Checkbox menu items toggle on click.** Clicking a checkbox item now flips its checked state before the click handler runs, on Windows, macOS and Linux, including items with no click handler set. Apps that toggled the state themselves in the callback should drop that workaround. By @mattkasun. ([#46](https://github.com/gogpu/systray/pull/46), [#45](https://github.com/gogpu/systray/issues/45))
+
+### Fixed
+
+- **macOS: tray-level updates now run on the main thread.** `SetIcon`, `SetTemplateIcon`, `SetTooltip` and `SetMenu`, along with `Show`, `Hide`, `ShowNotification` and menu item updates, now run their AppKit work on the main thread through the pending-ops queue drained by `drainUpdates:`. `Remove` closes the queue before returning, so later updates have no effect and queued waiters are released, and the native cleanup runs once on the main thread. By @gregleonberg-brt. ([#56](https://github.com/gogpu/systray/pull/56), [#55](https://github.com/gogpu/systray/issues/55))
+
 ## [0.4.1] - 2026-12-15
 
 ### Added
