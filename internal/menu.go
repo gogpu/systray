@@ -79,7 +79,7 @@ func (item *MenuItem) snapshot() menuItemSnapshot {
 	return snapshot
 }
 
-func (item *MenuItem) activate() {
+func (item *MenuItem) checkboxToggle() {
 	if item.Type != MenuItemCheckbox {
 		return
 	}
@@ -205,11 +205,12 @@ func (item *MenuItem) SetOnClick(fn func()) {
 	item.mu.Unlock()
 }
 
-// InvokeClick runs the item's click path synchronously on the caller's
-// goroutine. For radio items, it checks the item and unchecks all other items
-// in the same group before invoking OnClick. Safe for concurrent use from any
-// goroutine; no-op if no click handler is set.
+// InvokeClick runs the item's click path synchronously on the caller's goroutine.
+// It toggles checkbox items. For radio items, it checks the item and unchecks all
+// other items in the same group. If Onclick is set, it is invoked.
+// Safe for concurrent use from any goroutine.
 func (item *MenuItem) InvokeClick() {
+	item.checkboxToggle()
 	if item.Type == MenuItemRadio {
 		item.SetChecked(true)
 	}
