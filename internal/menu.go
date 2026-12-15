@@ -79,6 +79,19 @@ func (item *MenuItem) snapshot() menuItemSnapshot {
 	return snapshot
 }
 
+func (item *MenuItem) checkboxToggle() {
+	if item.Type != MenuItemCheckbox {
+		return
+	}
+	item.mu.Lock()
+	item.Checked = !item.Checked
+	u, snapshot := item.updateLocked()
+	item.mu.Unlock()
+	if u != nil {
+		_ = u.updateItem(snapshot)
+	}
+}
+
 // IsChecked returns the current checked state. Thread-safe.
 func (item *MenuItem) IsChecked() bool {
 	item.mu.Lock()
@@ -192,11 +205,12 @@ func (item *MenuItem) SetOnClick(fn func()) {
 	item.mu.Unlock()
 }
 
-// InvokeClick runs the item's click path synchronously on the caller's
-// goroutine. For radio items, it checks the item and unchecks all other items
-// in the same group before invoking OnClick. Safe for concurrent use from any
-// goroutine; no-op if no click handler is set.
+// InvokeClick runs the item's click path synchronously on the caller's goroutine.
+// It toggles checkbox items. For radio items, it checks the item and unchecks all
+// other items in the same group. If Onclick is set, it is invoked.
+// Safe for concurrent use from any goroutine.
 func (item *MenuItem) InvokeClick() {
+	item.checkboxToggle()
 	if item.Type == MenuItemRadio {
 		item.SetChecked(true)
 	}
@@ -252,6 +266,7 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 }
 
 // AddCheckbox appends a checkbox menu item and returns it for dynamic updates.
+// Clicking the item toggles its checked state before onClick runs, so onClick sees the new state.
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
 	item := &MenuItem{
 		id:      newMenuItemID(),

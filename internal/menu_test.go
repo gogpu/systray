@@ -97,6 +97,60 @@ func TestMenu_AddCheckbox(t *testing.T) {
 	}
 }
 
+func TestMenu_CheckboxToggle(t *testing.T) {
+	t.Parallel()
+
+	states := make(map[string]bool)
+	counts := 0
+	clickState := false
+
+	updater := &mockUpdater{onUpdate: func(mi *MenuItem) {
+		states[mi.Label] = mi.IsChecked()
+		counts++
+	}}
+
+	menu := NewMenu()
+	check1 := &MenuItem{}
+	check1 = menu.AddCheckbox("check1", false, func() {
+		clickState = check1.IsChecked()
+	})
+	check2 := menu.AddCheckbox("check2", false, nil)
+	normal := menu.Add("normal", nil)
+	SetMenuUpdater(menu, updater)
+
+	// checkbox with onClick
+	check1.InvokeClick()
+	if !states["check1"] {
+		t.Errorf("checked = %v, want %v", states["check1"], true)
+	}
+	if !clickState {
+		t.Errorf("checked = %v, want %v", clickState, true)
+	}
+	check1.InvokeClick()
+	if states["check1"] {
+		t.Errorf("checked = %v, want %v", states["check1"], false)
+	}
+	if clickState {
+		t.Errorf("checked = %v, want %v", states["check1"], false)
+	}
+
+	// checkbox without onClick
+	check2.InvokeClick()
+	if !states["check2"] {
+		t.Errorf("checked = %v, want %v", states["check2"], true)
+	}
+	check2.InvokeClick()
+	if states["check2"] {
+		t.Errorf("checked = %v, want %v", states["check2"], false)
+	}
+
+	// normal
+	normal.InvokeClick()
+	if counts != 4 {
+		t.Errorf("count= %v, want %v", counts, 4)
+	}
+}
+
 func TestMenu_AddSeparator(t *testing.T) {
 	t.Parallel()
 

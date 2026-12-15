@@ -61,10 +61,10 @@ func (item *MenuItem) SetOnClick(fn func()) {
 	item.impl.SetOnClick(fn)
 }
 
-// InvokeClick runs the item's click path synchronously on the caller's
-// goroutine. For radio items, it checks the item and unchecks all other items
-// in the same group before invoking the click callback. Safe for concurrent
-// use from any goroutine; no-op when no click handler is set.
+// InvokeClick runs the item's click path synchronously on the caller's goroutine.
+// It toggles checkbox items. For radio items, it checks the item and unchecks all
+// other items in the same group. If Onclick is set, it is invoked.
+// Safe for concurrent use from any goroutine.
 func (item *MenuItem) InvokeClick() {
 	item.impl.InvokeClick()
 }
@@ -86,6 +86,7 @@ func (m *Menu) Add(label string, onClick func()) *MenuItem {
 }
 
 // AddCheckbox appends a checkbox menu item and returns it for dynamic updates.
+// Clicking the item toggles its checked state before onClick runs, so onClick sees the new state
 func (m *Menu) AddCheckbox(label string, checked bool, onClick func()) *MenuItem {
 	item := m.impl.AddCheckbox(label, checked, onClick)
 	return &MenuItem{impl: item}
