@@ -4,6 +4,7 @@
 // Key features:
 //   - Multiple independent tray icons per application
 //   - Context menus with nested submenus, checkboxes, radio groups, and separators
+//   - Checkbox menu items toggle on click before their handler runs
 //   - Menu lifecycle hooks (OnMenuOpen, OnMenuClose)
 //   - OS-level notifications (balloon tips, notification center, D-Bus)
 //   - Dark mode icon switching and macOS template images

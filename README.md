@@ -157,11 +157,11 @@ sub := menu.AddSubmenu("More", submenu)                // Submenu → *MenuItem
 icon := menu.AddWithIcon("Save", iconPNG, onClick)     // With icon → *MenuItem
 ```
 
-`Add`, `AddCheckbox`, `AddRadio`, `AddSubmenu`, `AddWithIcon` return `*MenuItem` for dynamic updates. `AddSeparator` returns `*Menu` for chaining.
+`Add`, `AddCheckbox`, `AddRadio`, `AddSubmenu`, `AddWithIcon` return `*MenuItem` for dynamic updates. `AddSeparator` returns `*Menu` for chaining. Clicking a checkbox item toggles its checked state before the click handler runs, including a checkbox with no handler.
 
 ### Dynamic Menu Updates
 
-Update menu items at runtime from any goroutine — thread-safe, changes are applied in-place via native platform APIs (no menu rebuild). On macOS, updates are automatically dispatched to the main thread. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use; callbacks run synchronously on the platform UI thread and must not block it:
+Update menu items at runtime from any goroutine — thread-safe, changes are applied in-place via native platform APIs (no menu rebuild). On macOS, tray and menu updates are automatically dispatched to the main thread. All exported methods on `SystemTray`, `Menu` and `MenuItem` are safe for concurrent use; callbacks run synchronously on the platform UI thread and must not block it:
 
 ```go
 item.SetLabel("New Label")     // Change display text
