@@ -125,3 +125,43 @@ func TestLinuxTrayBuildItemUpdateTracksIconState(t *testing.T) {
 		t.Fatalf("itemHasIcon = %+v, want empty after menu rebuild drops all items", tray.itemHasIcon)
 	}
 }
+
+func TestDBusMenuItemPropertiesIconDataForNonNormalItems(t *testing.T) {
+	t.Parallel()
+
+	svc := &dbusMenuService{}
+	png := []byte{0x89, 0x50, 0x4e, 0x47}
+	menu := NewMenu()
+
+	checkbox := menu.AddCheckbox("Check", true, nil)
+	checkbox.SetIcon(png)
+
+	radio := menu.AddRadio("group", "Radio", nil)
+	radio.SetIcon(png)
+
+	sub := menu.AddSubmenu("Sub", NewMenu())
+	sub.SetIcon(png)
+
+	sep := menu.AddSeparator()
+	sep.SetIcon(png)
+
+	for _, tc := range []struct {
+		name     string
+		item     *MenuItem
+		wantIcon bool
+	}{
+		{"checkbox", checkbox, true},
+		{"radio", radio, true},
+		{"submenu", sub, true},
+		{"separator", sep, false},
+	} {
+		props := svc.itemProperties(tc.item.snapshot())
+		v, ok := props["icon-data"]
+		if ok != tc.wantIcon {
+			t.Fatalf("%s: has icon-data = %v, want %v", tc.name, ok, tc.wantIcon)
+		}
+		if tc.wantIcon && !reflect.DeepEqual(v.Value(), png) {
+			t.Fatalf("%s: icon-data = %v, want %v", tc.name, v.Value(), png)
+		}
+	}
+}

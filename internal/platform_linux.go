@@ -881,9 +881,10 @@ func (m *dbusMenuService) itemProperties(item menuItemSnapshot) map[string]dbus.
 		if item.disabled {
 			props["enabled"] = dbus.MakeVariant(false)
 		}
-		if len(item.icon) > 0 {
-			props["icon-data"] = dbus.MakeVariant(item.icon)
-		}
+	}
+
+	if item.itemType != MenuItemSeparator && len(item.icon) > 0 {
+		props["icon-data"] = dbus.MakeVariant(item.icon)
 	}
 
 	return props
