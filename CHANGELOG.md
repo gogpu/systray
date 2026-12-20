@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-20
+
+### Added
+
+- **macOS: `SetDarkModeIcon` switches the icon with the menu bar's light and dark appearance.** The tray observes the status item's `effectiveAppearance` and switches between the light and dark icons when the menu bar changes. Since macOS 11 the menu bar is translucent, so it follows the menu bar's actual appearance — which also depends on the desktop picture — rather than only the system Light/Dark setting. Template icons still take precedence, and `Hide`/`Show` restore the template and dark variants. By @dkess. ([#58](https://github.com/gogpu/systray/pull/58))
+
+### Fixed
+
+- **Windows: `SetDarkModeIcon` now switches the icon live when the system theme changes.** The tray's window was a message-only window (`HWND_MESSAGE`), which does not receive broadcast messages, so `WM_SETTINGCHANGE` with `"ImmersiveColorSet"` never arrived and the icon only updated after a restart; the broadcast `TaskbarCreated` was missed for the same reason, so the icon now also returns after an `explorer.exe` restart. The window is now a hidden top-level window with both messages allowed through UIPI. `SetIcon` called while in dark mode now keeps the dark variant instead of applying the light icon. By @dkess. ([#59](https://github.com/gogpu/systray/pull/59))
+- **macOS: menu items set disabled are now greyed out and cannot be clicked.** `NSMenu` auto-enables its items by default (`autoenablesItems` is `YES`), which makes AppKit ignore `setEnabled:`, and the initial disabled state was never applied when the menu was built. Both are fixed, submenus included. By @dkess. ([#60](https://github.com/gogpu/systray/pull/60))
+- **Linux: item icons are now emitted for checkbox, radio and submenu items.** Only normal items carried `icon-data` over D-Bus, so an icon set with `SetIcon` on those item types was lost; separators still ignore icons. By @miantiao-me. ([#85](https://github.com/gogpu/systray/pull/85))
+
 ## [0.4.2] - 2026-12-16
 
 ### Changed
@@ -188,7 +200,8 @@ if err != nil {
 - Run() message loop for standalone usage
 - 72 tests, 84% public API coverage
 
-[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/gogpu/systray/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/gogpu/systray/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/gogpu/systray/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/gogpu/systray/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/gogpu/systray/compare/v0.3.0...v0.4.0
