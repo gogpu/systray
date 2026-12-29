@@ -185,6 +185,21 @@ func TestLinuxTraySetExternalID(t *testing.T) {
 	}
 }
 
+func TestLinuxTraySetItemIsMenu(t *testing.T) {
+	tray := NewPlatformTray(nil).(*linuxTray)
+	if tray.itemIsMenu {
+		t.Fatal("default itemIsMenu = true, want false")
+	}
+	tray.SetItemIsMenu(true)
+	if !tray.itemIsMenu {
+		t.Error("itemIsMenu after SetItemIsMenu(true) = false, want true")
+	}
+	tray.SetItemIsMenu(false)
+	if tray.itemIsMenu {
+		t.Error("itemIsMenu after SetItemIsMenu(false) = true, want false")
+	}
+}
+
 func TestAboutToShowReportsStaleLayout(t *testing.T) {
 	t.Parallel()
 

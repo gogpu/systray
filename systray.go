@@ -33,6 +33,15 @@ type Options struct {
 	// executable's base name without its file extension, falling back to
 	// "systray" if the executable path cannot be determined.
 	ID string
+
+	// ItemIsMenu configures whether left-clicking the tray icon opens the
+	// context menu instead of triggering OnClick (Activate).
+	//
+	// On Linux, this is exported as the constant StatusNotifierItem "ItemIsMenu"
+	// D-Bus property. When false (the default), left-click invokes OnClick and
+	// right-click opens the menu; when true, left-click opens the menu directly.
+	// On Windows and macOS, this option is ignored.
+	ItemIsMenu bool
 }
 
 // SystemTray represents a system tray icon with context menu.
@@ -61,6 +70,9 @@ func New(opts *Options) (*SystemTray, error) {
 	platform := newPlatformTray(&t.impl.Callbacks)
 	if setter, ok := platform.(interface{ SetExternalID(string) }); ok {
 		setter.SetExternalID(resolveTrayID(cfg.ID))
+	}
+	if setter, ok := platform.(interface{ SetItemIsMenu(bool) }); ok {
+		setter.SetItemIsMenu(cfg.ItemIsMenu)
 	}
 	t.impl.Platform = platform
 	if err := platform.Create(); err != nil {
