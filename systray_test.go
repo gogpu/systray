@@ -30,6 +30,8 @@ type testPlatform struct {
 	createErr          error
 	externalID         string
 	externalIDAtCreate string
+	itemIsMenu         bool
+	itemIsMenuAtCreate bool
 	callbacks          *internal.Callbacks
 	icon               []byte
 	tooltip            string
@@ -41,10 +43,12 @@ type testPlatform struct {
 	lastUpdatedItem    *internal.MenuItem
 }
 
-func (m *testPlatform) SetExternalID(id string) { m.externalID = id }
+func (m *testPlatform) SetExternalID(id string)    { m.externalID = id }
+func (m *testPlatform) SetItemIsMenu(isMenu bool) { m.itemIsMenu = isMenu }
 func (m *testPlatform) Create() error {
 	m.created = true
 	m.externalIDAtCreate = m.externalID
+	m.itemIsMenuAtCreate = m.itemIsMenu
 	return m.createErr
 }
 func (m *testPlatform) SetIcon(png []byte) error          { m.icon = png; return nil }
@@ -596,12 +600,15 @@ func TestNew_ExplicitIDAppliedBeforeCreate(t *testing.T) {
 	mock := &testPlatform{}
 	stubNewPlatformTray(t, mock)
 
-	tray, err := New(&Options{ID: "com.example.demo"})
+	tray, err := New(&Options{ID: "com.example.demo", ItemIsMenu: true})
 	if err != nil {
 		t.Fatalf("New returned unexpected error: %v", err)
 	}
 	if mock.externalIDAtCreate != "com.example.demo" {
 		t.Errorf("external ID at Create = %q, want %q", mock.externalIDAtCreate, "com.example.demo")
+	}
+	if !mock.itemIsMenuAtCreate {
+		t.Error("itemIsMenu at Create = false, want true")
 	}
 
 	// Fluent setters must update the shared Callbacks pointer held by platform.

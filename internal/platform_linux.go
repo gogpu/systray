@@ -64,6 +64,7 @@ type linuxTray struct {
 	menuProps  *prop.Properties
 	busName    string
 	externalID string
+	itemIsMenu bool
 	trayID     TrayID
 	callbacks  *Callbacks
 
@@ -108,6 +109,12 @@ func NewPlatformTray(callbacks *Callbacks) PlatformTray {
 // Must be called before Create; an empty ID falls back to the D-Bus bus name.
 func (t *linuxTray) SetExternalID(id string) {
 	t.externalID = id
+}
+
+// SetItemIsMenu sets the StatusNotifierItem "ItemIsMenu" property exported by Create.
+// Must be called before Create.
+func (t *linuxTray) SetItemIsMenu(isMenu bool) {
+	t.itemIsMenu = isMenu
 }
 
 func (t *linuxTray) sniID() string {
@@ -157,7 +164,7 @@ func (t *linuxTray) Create() error {
 			"IconPixmap":    {Value: []dbusPixmap{}, Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"ToolTip":       {Value: dbusTooltip{}, Writable: false, Emit: prop.EmitTrue, Callback: nil},
 			"Menu":          {Value: dbus.ObjectPath(menuPath), Writable: false, Emit: prop.EmitConst, Callback: nil},
-			"ItemIsMenu":    {Value: true, Writable: false, Emit: prop.EmitConst, Callback: nil},
+			"ItemIsMenu":    {Value: t.itemIsMenu, Writable: false, Emit: prop.EmitConst, Callback: nil},
 			"WindowId":      {Value: int32(0), Writable: false, Emit: prop.EmitConst, Callback: nil},
 			"IconThemePath": {Value: "", Writable: false, Emit: prop.EmitConst, Callback: nil},
 		},
