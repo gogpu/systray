@@ -3,9 +3,13 @@
 package internal
 
 import (
+	"bytes"
 	"fmt"
 	"hash/fnv"
+	"image"
+	_ "image/png"
 	"log/slog"
+	"math"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -86,7 +90,14 @@ const (
 const (
 	miimState  = 0x00000001
 	miimString = 0x00000040
+	miimBitmap = 0x00000080
 	miimFType  = 0x00000100
+)
+
+// GDI DIB constants.
+const (
+	biRGB        = 0
+	dibRGBColors = 0
 )
 
 // Menu item fType flags.
@@ -122,6 +133,7 @@ var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
+	gdi32    = windows.NewLazySystemDLL("gdi32.dll")
 
 	procShellNotifyIconW = shell32.NewProc("Shell_NotifyIconW")
 	procRegisterClassExW = user32.NewProc("RegisterClassExW")
@@ -147,7 +159,24 @@ var (
 	procShellNotifyIconGetRect      = shell32.NewProc("Shell_NotifyIconGetRect")
 	procSetMenuItemInfoW            = user32.NewProc("SetMenuItemInfoW")
 	procPostQuitMessage             = user32.NewProc("PostQuitMessage")
+	procCreateDIBSection            = gdi32.NewProc("CreateDIBSection")
+	procDeleteObject                = gdi32.NewProc("DeleteObject")
 )
+
+// bitmapInfoHeader is the 40-byte Win32 BITMAPINFOHEADER structure.
+type bitmapInfoHeader struct {
+	biSize          uint32
+	biWidth         int32
+	biHeight        int32
+	biPlanes        uint16
+	biBitCount      uint16
+	biCompression   uint32
+	biSizeImage     uint32
+	biXPelsPerMeter int32
+	biYPelsPerMeter int32
+	biClrUsed       uint32
+	biClrImportant  uint32
+}
 
 // menuItemInfoW is the Win32 MENUITEMINFOW structure for SetMenuItemInfoW.
 type menuItemInfoW struct {
@@ -290,23 +319,92 @@ type win32Tray struct {
 	// pendingMenu/pendingHMenu: SetMenu(nil) queues a null menu, which is a
 	// meaningful request (remove the menu) and must not read as "nothing
 	// queued" when the popup returns.
-	pendingMenu    *menuItemMap
-	pendingHMenu   uintptr
-	hasPending     bool
-	pendingDestroy []uintptr // HMENUs freed once the in-flight popup returns
-	destroyed      bool      // the message window is gone; only free handles
+	pendingMenu     *menuItemMap
+	pendingHMenu    uintptr
+	hasPending      bool
+	pendingDestroy  []uintptr            // HMENUs freed once the in-flight popup returns
+	deferredBitmaps map[uintptr][]uintptr // HBITMAPs owned by HMENUs waiting for popup close
+	destroyed       bool                 // the message window is gone; only free handles
 
 	// trackPopup overrides the native TrackPopupMenu call in tests.
 	trackPopup func(hmenu uintptr) uint32
 }
 
 // menuItemMap is the state of one built HMENU. A value is replaced as a whole
-// and never mutated, so a described menu is always self-consistent.
+// and never mutated (except cached icon handles updated under menuMu), so a
+// described menu is always self-consistent.
 type menuItemMap struct {
-	hmenu  uintptr
-	cmd    map[uint32]*MenuItem // command ID (= stable MenuItem.ID()) -> item
-	owners map[uint32]uintptr   // MenuItem.ID() -> owning HMENU handle
-	pos    map[uint32]uint32    // MenuItem.ID() -> position within owning HMENU
+	hmenu   uintptr
+	cmd     map[uint32]*MenuItem // command ID (= stable MenuItem.ID()) -> item
+	owners  map[uint32]uintptr   // MenuItem.ID() -> owning HMENU handle
+	pos     map[uint32]uint32    // MenuItem.ID() -> position within owning HMENU
+	bitmaps map[uint32]uintptr   // MenuItem.ID() -> owned HBITMAP for hbmpItem
+	icons   map[uint32][]byte    // MenuItem.ID() -> PNG bytes currently loaded into bitmaps
+}
+
+// deleteBitmap releases a Win32 HBITMAP handle if non-zero.
+func deleteBitmap(hbmp uintptr) {
+	if hbmp == 0 {
+		return
+	}
+	if ret, _, _ := procDeleteObject.Call(hbmp); ret == 0 {
+		slog.Warn("systray: DeleteObject failed for menu item HBITMAP")
+	}
+}
+
+// freeMenuBitmaps releases every HBITMAP owned by state.
+func freeMenuBitmaps(state *menuItemMap) {
+	if state == nil || len(state.bitmaps) == 0 {
+		return
+	}
+	for id, hbmp := range state.bitmaps {
+		deleteBitmap(hbmp)
+		delete(state.bitmaps, id)
+	}
+	state.icons = nil
+}
+
+// extractMenuBitmaps removes and returns all HBITMAP handles owned by state so
+// they can be freed after a deferred HMENU finishes tracking.
+func extractMenuBitmaps(state *menuItemMap) []uintptr {
+	if state == nil || len(state.bitmaps) == 0 {
+		return nil
+	}
+	out := make([]uintptr, 0, len(state.bitmaps))
+	for id, hbmp := range state.bitmaps {
+		if hbmp != 0 {
+			out = append(out, hbmp)
+		}
+		delete(state.bitmaps, id)
+	}
+	state.icons = nil
+	return out
+}
+
+func (t *win32Tray) deferBitmapsLocked(hmenu uintptr, state *menuItemMap) {
+	if hmenu == 0 {
+		freeMenuBitmaps(state)
+		return
+	}
+	handles := extractMenuBitmaps(state)
+	if len(handles) == 0 {
+		return
+	}
+	if t.deferredBitmaps == nil {
+		t.deferredBitmaps = make(map[uintptr][]uintptr)
+	}
+	t.deferredBitmaps[hmenu] = append(t.deferredBitmaps[hmenu], handles...)
+}
+
+func (t *win32Tray) freeDeferredBitmapsLocked(hmenu uintptr) {
+	handles := t.deferredBitmaps[hmenu]
+	if len(handles) == 0 {
+		return
+	}
+	delete(t.deferredBitmaps, hmenu)
+	for _, hbmp := range handles {
+		deleteBitmap(hbmp)
+	}
 }
 
 // NewPlatformTray creates a Win32 system tray implementation.
@@ -570,6 +668,7 @@ func (t *win32Tray) SetMenu(menu *Menu) error {
 		// again. Drop what was built instead of leaking it.
 		t.menuMu.Unlock()
 		destroyMenu(newHMenu)
+		freeMenuBitmaps(newState)
 		return nil
 	}
 	if t.popupOpen || t.hasPending {
@@ -590,9 +689,10 @@ func (t *win32Tray) SetMenu(menu *Menu) error {
 // replaces. A popup that is already tracking the replaced menu keeps using the
 // snapshot it took when it opened. Caller must hold menuMu.
 func (t *win32Tray) publishMenuLocked(menu *menuItemMap, hmenu uintptr) {
+	oldState := t.menuState
 	oldHMenu := t.hmenu
 	t.menuState, t.hmenu = menu, hmenu
-	t.retireHMenuLocked(oldHMenu)
+	t.retireHMenuLocked(oldState, oldHMenu)
 }
 
 // retireHMenuLocked frees an HMENU that is no longer displayed. If a popup is
@@ -603,24 +703,33 @@ func (t *win32Tray) publishMenuLocked(menu *menuItemMap, hmenu uintptr) {
 // popup is open, so in the normal flow it is unreachable and only a re-entrant
 // showContextMenu can get here.
 // Caller must hold menuMu.
-func (t *win32Tray) retireHMenuLocked(hmenu uintptr) {
+func (t *win32Tray) retireHMenuLocked(state *menuItemMap, hmenu uintptr) {
 	if hmenu == 0 {
+		freeMenuBitmaps(state)
 		return
 	}
 	if t.popupOpen {
 		t.pendingDestroy = append(t.pendingDestroy, hmenu)
+		t.deferBitmapsLocked(hmenu, state)
 		return
 	}
 	destroyMenu(hmenu)
+	freeMenuBitmaps(state)
+	t.freeDeferredBitmapsLocked(hmenu)
 }
 
 // retirePendingMenuLocked drops a queued menu that a newer one supersedes.
 // Caller must hold menuMu.
 func (t *win32Tray) retirePendingMenuLocked() {
+	state := t.pendingMenu
 	hmenu := t.pendingHMenu
 	t.pendingMenu, t.pendingHMenu, t.hasPending = nil, 0, false
 	if hmenu != 0 && hmenu != t.popupHMenu {
 		destroyMenu(hmenu)
+		freeMenuBitmaps(state)
+		t.freeDeferredBitmapsLocked(hmenu)
+	} else if hmenu == t.popupHMenu {
+		t.deferBitmapsLocked(hmenu, state)
 	}
 }
 
@@ -665,12 +774,19 @@ func (t *win32Tray) finalizePopupLocked() {
 		for _, h := range deferred {
 			if h != 0 && h != popupHMenu && h != hmenu {
 				destroyMenu(h)
+				t.freeDeferredBitmapsLocked(h)
 			}
 		}
 		if hmenu != popupHMenu {
 			destroyMenu(hmenu)
+			freeMenuBitmaps(menu)
+			t.freeDeferredBitmapsLocked(hmenu)
 		}
 		destroyMenu(popupHMenu)
+		if hmenu == popupHMenu {
+			freeMenuBitmaps(menu)
+		}
+		t.freeDeferredBitmapsLocked(popupHMenu)
 		return
 	}
 
@@ -681,10 +797,12 @@ func (t *win32Tray) finalizePopupLocked() {
 		for _, h := range deferred {
 			if h != 0 && h != popupHMenu && h != t.hmenu {
 				destroyMenu(h)
+				t.freeDeferredBitmapsLocked(h)
 			}
 		}
 		if popupHMenu != 0 && popupHMenu != t.hmenu {
 			destroyMenu(popupHMenu)
+			t.freeDeferredBitmapsLocked(popupHMenu)
 		}
 		return
 	}
@@ -697,6 +815,7 @@ func (t *win32Tray) finalizePopupLocked() {
 	}
 	if t.hmenu != popupHMenu && t.hmenu != hmenu {
 		stale = append(stale, t.hmenu)
+		t.deferBitmapsLocked(t.hmenu, t.menuState)
 	}
 	if popupHMenu != 0 && popupHMenu != hmenu {
 		stale = append(stale, popupHMenu)
@@ -705,6 +824,7 @@ func (t *win32Tray) finalizePopupLocked() {
 	t.menuState, t.hmenu = menu, hmenu
 	for _, h := range stale {
 		destroyMenu(h)
+		t.freeDeferredBitmapsLocked(h)
 	}
 }
 
@@ -965,6 +1085,7 @@ func (t *win32Tray) buildHMENU(menu *Menu, state *menuItemMap) (uintptr, error) 
 
 	if err := t.populateMenu(hmenu, menu, state); err != nil {
 		destroyMenu(hmenu)
+		freeMenuBitmaps(state)
 		return 0, err
 	}
 
@@ -1025,6 +1146,9 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu, state *menuItemMap) 
 			// the owning HMENU and position for fByPosition-based updates.
 			state.owners[item.ID()] = hmenu
 			state.pos[item.ID()] = uint32(pos)
+			if len(snapshot.icon) > 0 {
+				t.applyItemIcon(hmenu, uintptr(pos), 1, item.ID(), snapshot.icon, state)
+			}
 			pos++
 
 		default: // MenuItemNormal, MenuItemCheckbox, MenuItemRadio
@@ -1060,6 +1184,9 @@ func (t *win32Tray) populateMenu(hmenu uintptr, menu *Menu, state *menuItemMap) 
 			}
 			state.owners[item.ID()] = hmenu
 			state.cmd[cmdID] = item
+			if len(snapshot.icon) > 0 {
+				t.applyItemIcon(hmenu, uintptr(cmdID), 0, item.ID(), snapshot.icon, state)
+			}
 			pos++
 		}
 	}
@@ -1144,7 +1271,60 @@ func (t *win32Tray) updateItemInMenu(state *menuItemMap, item menuItemSnapshot) 
 		return fmt.Errorf("SetMenuItemInfoW failed for item %q", item.label)
 	}
 
+	if !bytes.Equal(state.icons[item.id], item.icon) {
+		t.applyItemIcon(hmenu, uItem, fByPosition, item.id, item.icon, state)
+	}
+
 	return nil
+}
+
+// applyItemIcon converts pngBytes into a premultiplied 32-bit BGRA HBITMAP and
+// attaches it to the menu item via MIIM_BITMAP. Best-effort: decode/GDI errors
+// are logged and leave the previous bitmap untouched. Caller must hold menuMu
+// for already-published menus.
+func (t *win32Tray) applyItemIcon(hmenu, uItem, fByPosition uintptr, itemID uint32, pngBytes []byte, state *menuItemMap) {
+	var newHbmp uintptr
+	if len(pngBytes) > 0 {
+		hbmp, err := pngToHBITMAP(pngBytes)
+		if err != nil {
+			slog.Warn("systray: menu item icon decode failed", "id", itemID, "err", err)
+			return
+		}
+		newHbmp = hbmp
+	}
+
+	mii := menuItemInfoW{
+		cbSize:   uint32(unsafe.Sizeof(menuItemInfoW{})),
+		fMask:    miimBitmap,
+		hbmpItem: newHbmp,
+	}
+	ret, _, _ := procSetMenuItemInfoW.Call(hmenu, uItem, fByPosition, uintptr(unsafe.Pointer(&mii)))
+	if ret == 0 {
+		deleteBitmap(newHbmp)
+		slog.Warn("systray: SetMenuItemInfoW MIIM_BITMAP failed", "id", itemID)
+		return
+	}
+
+	if state == nil {
+		deleteBitmap(newHbmp)
+		return
+	}
+	if old := state.bitmaps[itemID]; old != 0 {
+		deleteBitmap(old)
+	}
+	if newHbmp != 0 {
+		if state.bitmaps == nil {
+			state.bitmaps = make(map[uint32]uintptr)
+		}
+		if state.icons == nil {
+			state.icons = make(map[uint32][]byte)
+		}
+		state.bitmaps[itemID] = newHbmp
+		state.icons[itemID] = append([]byte(nil), pngBytes...)
+	} else {
+		delete(state.bitmaps, itemID)
+		delete(state.icons, itemID)
+	}
 }
 
 // --- Window procedure ---
@@ -1198,6 +1378,7 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		t.menuMu.Lock()
 		t.destroyed = true
 		hMenus := []uintptr{t.hmenu, t.pendingHMenu}
+		menuStates := []*menuItemMap{t.menuState, t.pendingMenu}
 		t.hmenu, t.menuState = 0, nil
 		t.pendingHMenu, t.pendingMenu, t.hasPending = 0, nil, false
 		deferred := t.pendingDestroy
@@ -1206,6 +1387,19 @@ func trayWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 		// that popup is still tracking must not be destroyed here;
 		// finalizePopupLocked frees it once the popup returns.
 		popupHMenu := t.popupHMenu
+		for i, h := range hMenus {
+			if h == popupHMenu {
+				t.deferBitmapsLocked(h, menuStates[i])
+			} else {
+				freeMenuBitmaps(menuStates[i])
+				t.freeDeferredBitmapsLocked(h)
+			}
+		}
+		for _, h := range deferred {
+			if h != 0 && h != popupHMenu {
+				t.freeDeferredBitmapsLocked(h)
+			}
+		}
 		t.menuMu.Unlock()
 		for _, h := range hMenus {
 			if h != 0 && h != popupHMenu {
@@ -1485,4 +1679,160 @@ func pngToHICON(png []byte) (uintptr, error) {
 	}
 
 	return hicon, nil
+}
+
+// --- PNG to HBITMAP conversion for menu item icons ---
+
+// pngToHBITMAP decodes a PNG image and scales it to the system small-icon size
+// as a top-down 32-bit premultiplied BGRA DIBSection suitable for MIIM_BITMAP.
+func pngToHBITMAP(pngBytes []byte) (uintptr, error) {
+	cx, _, _ := procGetSystemMetrics.Call(uintptr(smCXSmIcon))
+	cy, _, _ := procGetSystemMetrics.Call(uintptr(smCYSmIcon))
+	w, h := int(cx), int(cy)
+	if w <= 0 {
+		w = 16
+	}
+	if h <= 0 {
+		h = 16
+	}
+
+	bgra, err := pngToPremultipliedBGRA(pngBytes, w, h)
+	if err != nil {
+		return 0, err
+	}
+
+	bmi := bitmapInfoHeader{
+		biSize:        uint32(unsafe.Sizeof(bitmapInfoHeader{})),
+		biWidth:       int32(w),
+		biHeight:      -int32(h), // top-down DIB
+		biPlanes:      1,
+		biBitCount:    32,
+		biCompression: biRGB,
+	}
+
+	var bits unsafe.Pointer
+	hbmp, _, _ := procCreateDIBSection.Call(
+		0,
+		uintptr(unsafe.Pointer(&bmi)),
+		dibRGBColors,
+		uintptr(unsafe.Pointer(&bits)),
+		0,
+		0,
+	)
+	if hbmp == 0 || bits == nil {
+		return 0, fmt.Errorf("CreateDIBSection failed for %dx%d menu icon", w, h)
+	}
+
+	dst := unsafe.Slice((*byte)(bits), len(bgra))
+	copy(dst, bgra)
+	return hbmp, nil
+}
+
+// pngToPremultipliedBGRA decodes raw PNG bytes and resamples them into a
+// width x height premultiplied BGRA buffer using bilinear/box averaging.
+func pngToPremultipliedBGRA(pngBytes []byte, width, height int) ([]byte, error) {
+	if len(pngBytes) == 0 {
+		return nil, fmt.Errorf("empty PNG data")
+	}
+	if width <= 0 || height <= 0 {
+		return nil, fmt.Errorf("invalid target dimensions %dx%d", width, height)
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(pngBytes))
+	if err != nil {
+		return nil, fmt.Errorf("decode PNG: %w", err)
+	}
+	bounds := img.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return nil, fmt.Errorf("empty source PNG bounds %dx%d", srcW, srcH)
+	}
+
+	out := make([]byte, width*height*4)
+	scaleX := float64(srcW) / float64(width)
+	scaleY := float64(srcH) / float64(height)
+
+	for dy := 0; dy < height; dy++ {
+		y0 := float64(dy) * scaleY
+		y1 := float64(dy+1) * scaleY
+		iy0 := int(math.Floor(y0))
+		iy1 := int(math.Ceil(y1))
+		if iy1 <= iy0 {
+			iy1 = iy0 + 1
+		}
+		if iy1 > srcH {
+			iy1 = srcH
+		}
+
+		for dx := 0; dx < width; dx++ {
+			x0 := float64(dx) * scaleX
+			x1 := float64(dx+1) * scaleX
+			ix0 := int(math.Floor(x0))
+			ix1 := int(math.Ceil(x1))
+			if ix1 <= ix0 {
+				ix1 = ix0 + 1
+			}
+			if ix1 > srcW {
+				ix1 = srcW
+			}
+
+			var sumR, sumG, sumB, sumA, totalW float64
+			for sy := iy0; sy < iy1; sy++ {
+				wy := math.Min(float64(sy+1), y1) - math.Max(float64(sy), y0)
+				if wy <= 0 {
+					continue
+				}
+				for sx := ix0; sx < ix1; sx++ {
+					wx := math.Min(float64(sx+1), x1) - math.Max(float64(sx), x0)
+					if wx <= 0 {
+						continue
+					}
+					w := wx * wy
+					r, g, b, a := img.At(bounds.Min.X+sx, bounds.Min.Y+sy).RGBA()
+					sumR += float64(r) * w
+					sumG += float64(g) * w
+					sumB += float64(b) * w
+					sumA += float64(a) * w
+					totalW += w
+				}
+			}
+
+			if totalW == 0 {
+				continue
+			}
+			// color.Color.RGBA() returns 16-bit alpha-premultiplied components.
+			toByte := func(v float64) byte {
+				n := int(math.Round((v / totalW) / 257.0))
+				if n < 0 {
+					return 0
+				}
+				if n > 255 {
+					return 255
+				}
+				return byte(n)
+			}
+			a := toByte(sumA)
+			r := toByte(sumR)
+			g := toByte(sumG)
+			b := toByte(sumB)
+			if r > a {
+				r = a
+			}
+			if g > a {
+				g = a
+			}
+			if b > a {
+				b = a
+			}
+
+			off := (dy*width + dx) * 4
+			out[off+0] = b
+			out[off+1] = g
+			out[off+2] = r
+			out[off+3] = a
+		}
+	}
+
+	return out, nil
 }
