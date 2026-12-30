@@ -1189,6 +1189,14 @@ func (t *darwinTray) buildNSMenu(title string, menu *Menu, build *menuBuild) dar
 			// Apply the initial enabled state.
 			nsItem.SendBool(darwinSels.setEnabled, !snapshot.disabled)
 
+			// Set icon if provided.
+			if len(snapshot.icon) > 0 {
+				nsImage := createNSImage(snapshot.icon, false)
+				if !nsImage.IsNil() {
+					nsItem.SendPtr(darwinSels.setImage, nsImage.Ptr())
+				}
+			}
+
 			nsMenu.SendPtr(darwinSels.addItem, nsItem.Ptr())
 
 			// Store the submenu container handle for dynamic updates.

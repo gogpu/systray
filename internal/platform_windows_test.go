@@ -1163,3 +1163,115 @@ func TestSetIconKeepsDarkVariantInDarkMode(t *testing.T) {
 		t.Fatalf("SetIcon(validLight) in light mode: %v", err)
 	}
 }
+
+func getMenuItemBitmap(t *testing.T, hmenu uintptr, uItem uintptr, byPosition bool) uintptr {
+	t.Helper()
+	var fByPosition uintptr
+	if byPosition {
+		fByPosition = 1
+	}
+	mii := menuItemInfoW{
+		cbSize: uint32(unsafe.Sizeof(menuItemInfoW{})),
+		fMask:  miimBitmap,
+	}
+	ret, _, _ := procGetMenuItemInfoW.Call(hmenu, uItem, fByPosition, uintptr(unsafe.Pointer(&mii)))
+	if ret == 0 {
+		t.Fatalf("GetMenuItemInfoW(MIIM_BITMAP) failed for hmenu=%#x uItem=%#x byPosition=%v", hmenu, uItem, byPosition)
+	}
+	return mii.hbmpItem
+}
+
+func TestMenuItemIcons_NativeReadbackAndCleanup(t *testing.T) {
+	nrgba := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			nrgba.SetNRGBA(x, y, color.NRGBA{R: 255, A: 200})
+		}
+	}
+	var redBuf bytes.Buffer
+	if err := png.Encode(&redBuf, nrgba); err != nil {
+		t.Fatalf("encode red test PNG: %v", err)
+	}
+	redPNG := redBuf.Bytes()
+	bluePNG := makeWin32TestPNG(t, color.RGBA{B: 255, A: 255})
+
+	// Verify premultiplied BGRA conversion directly.
+	bgra, err := pngToPremultipliedBGRA(redPNG, 8, 8)
+	if err != nil {
+		t.Fatalf("pngToPremultipliedBGRA: %v", err)
+	}
+	if len(bgra) != 8*8*4 {
+		t.Fatalf("bgra len = %d, want %d", len(bgra), 8*8*4)
+	}
+	// Red=255 with alpha=200 => premultiplied R=200, G=0, B=0, A=200.
+	if bgra[0] != 0 || bgra[1] != 0 || bgra[2] != 200 || bgra[3] != 200 {
+		t.Errorf("first pixel BGRA = %v, want [0 0 200 200]", bgra[:4])
+	}
+
+	tray := newTestWin32Tray()
+	menu := NewMenu()
+	normal := menu.AddWithIcon("Normal", redPNG, nil)
+	checkbox := menu.AddCheckbox("Check", true, nil)
+	checkbox.Icon = append([]byte(nil), redPNG...)
+	sub := NewMenu()
+	child := sub.AddWithIcon("Child", redPNG, nil)
+	submenu := menu.AddSubmenu("Submenu", sub)
+	submenu.Icon = append([]byte(nil), redPNG...)
+	noIcon := menu.Add("NoIcon", nil)
+
+	if err := tray.SetMenu(menu); err != nil {
+		t.Fatalf("SetMenu: %v", err)
+	}
+	setMenuSnapshotUpdater(menu, tray)
+	t.Cleanup(func() {
+		tray.menuMu.Lock()
+		h, state := tray.hmenu, tray.menuState
+		tray.hmenu, tray.menuState = 0, nil
+		tray.menuMu.Unlock()
+		destroyMenu(h)
+		freeMenuBitmaps(state)
+	})
+
+	tray.menuMu.Lock()
+	hmenu := tray.hmenu
+	state := tray.menuState
+	tray.menuMu.Unlock()
+
+	if h := getMenuItemBitmap(t, hmenu, uintptr(normal.ID()), false); h == 0 {
+		t.Errorf("normal item hbmpItem is 0")
+	}
+	if h := getMenuItemBitmap(t, hmenu, uintptr(checkbox.ID()), false); h == 0 {
+		t.Errorf("checkbox item hbmpItem is 0")
+	}
+	subPos := state.pos[submenu.ID()]
+	subHbmp := getMenuItemBitmap(t, hmenu, uintptr(subPos), true)
+	if subHbmp == 0 {
+		t.Errorf("submenu container hbmpItem is 0")
+	}
+	if h := getMenuItemBitmap(t, state.owners[child.ID()], uintptr(child.ID()), false); h == 0 {
+		t.Errorf("submenu child hbmpItem is 0")
+	}
+	if h := getMenuItemBitmap(t, hmenu, uintptr(noIcon.ID()), false); h != 0 {
+		t.Errorf("noIcon item hbmpItem = %#x, want 0", h)
+	}
+
+	// Updating submenu container icon replaces the handle; same bytes keep it.
+	submenu.SetIcon(redPNG)
+	if got := getMenuItemBitmap(t, hmenu, uintptr(subPos), true); got != subHbmp {
+		t.Errorf("SetIcon with identical bytes replaced HBITMAP: %#x -> %#x", subHbmp, got)
+	}
+	submenu.SetIcon(bluePNG)
+	blueHbmp := getMenuItemBitmap(t, hmenu, uintptr(subPos), true)
+	if blueHbmp == 0 || blueHbmp == subHbmp {
+		t.Errorf("SetIcon(bluePNG) did not produce a new HBITMAP: old=%#x new=%#x", subHbmp, blueHbmp)
+	}
+
+	// Clearing icon removes bitmap from HMENU and owned map.
+	submenu.SetIcon(nil)
+	if got := getMenuItemBitmap(t, hmenu, uintptr(subPos), true); got != 0 {
+		t.Errorf("SetIcon(nil) left hbmpItem = %#x, want 0", got)
+	}
+	if _, exists := state.bitmaps[submenu.ID()]; exists {
+		t.Errorf("state.bitmaps still holds submenu entry after SetIcon(nil)")
+	}
+}
